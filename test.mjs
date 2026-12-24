@@ -258,6 +258,13 @@ test('the installer downloads everything before it changes anything, and lets th
   assert.equal((await call('/a/routers', { name: 'x', iface: 'bridge' })).status, 400); // default LAN without the owner's own device
 });
 
+test('hotspot mode: what a paid phone receives cannot be shared on, and removing SpotBill undoes it', async () => {
+  const get = async f => (await call(`/r/${router.token}/${f}.rsc`)).body, add = '/ip firewall mangle add chain=postrouting out-interface=$sbIf action=change-ttl new-ttl=set:1 comment=spotbill\n', del = '/ip firewall mangle remove [find where comment="spotbill"]';
+  const rsc = await get('install');
+  assert.equal(rsc.split(add).length, 2); assert.ok(rsc.indexOf(del) > 0 && rsc.indexOf(del) < rsc.indexOf(add)); // installing twice leaves one rule
+  assert.ok((await get('uninstall')).includes(del));
+});
+
 // ---------- PPPoE ----------
 const newPpp = (username = '0712345678', package_id = 1) => call('/a/accounts', { kind: 'pppoe', username, password: 'shop1', package_id, router_id: router.id });
 const pppRow = async () => (await call('/a/accounts?kind=pppoe')).body[0];

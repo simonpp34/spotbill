@@ -113,6 +113,7 @@ const REMOVE = `:do { /system scheduler remove [find where name="spotbill-timer"
 :do { /interface pppoe-server server remove [find where service-name="spotbill"] } on-error={}
 :do { /ip pool remove [find where name="spotbill-ppp"] } on-error={}
 :do { /ip firewall nat remove [find where comment="spotbill-ppp"] } on-error={}
+:do { /ip firewall mangle remove [find where comment="spotbill"] } on-error={}
 :do { [[:parse "/ipv6 firewall filter remove [find where comment=\\"spotbill\\"]"]] } on-error={}
 `;
 
@@ -158,6 +159,9 @@ ${r.admin_mac ? `/ip hotspot ip-binding add mac-address=${r.admin_mac} type=bypa
 } else={
   /ip hotspot set [find where interface=$sbIf] profile=spotbill disabled=no
 }
+# Hotspot mode: every phone pays for itself. What the router sends to customers may travel one hop only, so a phone gets it,
+# but a phone or WiFi router that shares its connection has to drop it. PPPoE customers have their own link and are not affected.
+/ip firewall mangle add chain=postrouting out-interface=$sbIf action=change-ttl new-ttl=set:1 comment=spotbill
 /ip hotspot walled-garden add dst-host="${host}" action=allow comment=spotbill
 # Before 7.5 the line above does not work for HTTPS, so the server's address is opened instead
 :if ([/system resource get version]~"^(6|7[.][0-4][^0-9])") do={

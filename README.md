@@ -43,13 +43,13 @@ The username `admin` is the main admin. The Members page, which only the main ad
 
 ## What to know
 
-- **WiFi routers behind the MikroTik** must be in access point (bridge) mode. In normal router mode all phones on it look like one device, so one payment opens the internet for everyone.
+- **Hotspot mode:** every phone sees the payment page and pays for itself. WiFi routers plugged into the MikroTik must be in Access Point (AP, bridge) mode, or have DHCP off and the cable in a LAN port. In normal router mode a WiFi router hides its phones from the MikroTik, so SpotBill gives those phones no internet at all instead of letting one payment open it for everyone. For the same reason a customer cannot share their package from their phone. A skilled person can get around this with special router settings.
 
 - **Routers:** any MikroTik with RouterOS 6.45 or newer, or 7. Switches that run SwOS cannot do this. RouterOS licence level 4 allows 200 hotspot users at once, level 5 allows 500.
 - **What the installer changes:** it saves a backup called `before-spotbill`, sets up the hotspot and a PPPoE server on the interface you name, turns FastTrack off (FastTrack skips speed limits, so the router's CPU works harder), and blocks IPv6 for customers (the hotspot cannot see IPv6). The remove command undoes this but keeps the backup file, which you can delete under Files in Winbox. One exception: if the interface already had a hotspot, that hotspot goes back to the `default` profile, so choose its old profile again.
 - **PPPoE:** create the customer on the PPPoE page. Their router must reach the customer interface by cable or a bridged WiFi link, and use PPPoE with that username and password. Packages, daily caps and Disconnect work the same. There is no M-Pesa page on PPPoE: when the time ends the connection stops, and you press Renew after they pay you. Traffic in the last seconds before a customer's router redials is not counted. PPPoE passwords are kept readable in the database and on the router, because the router needs them to check the login.
-- **Installed before PPPoE was added?** Run the install command again.
-- **A customer's own router** counts as one device. Everyone behind it shares one package and one daily cap.
+- **Installed before PPPoE or Hotspot mode was added?** Run the install command again.
+- **A customer's own router** must use PPPoE. Everyone behind it then shares one package and one daily cap.
 - **Locked out?** Open Winbox, go to the Neighbors tab and connect by the router's MAC address, not its IP address.
 - **A customer who paid is asked to pay again:** phones can change their WiFi address by themselves. The customer enters the code from the M-Pesa SMS under Voucher. If that fails, read them the "Move code" next to their number on the Devices page.
 - **Replacing a router:** keep its entry on the website and run the same install command on the new one. Customers keep their time.
