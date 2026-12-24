@@ -135,6 +135,57 @@ test('paying again gives a fresh cap on a small package too', async () => {
   assert.deepEqual(await sync(`A,${MAC},10.5.50.10,sb-200k,0,0`), [`L,${MAC},10.5.50.10,3000k`]);
 });
 
+test('M-Pesa is offered only when every detail is filled in, and the owner is told what is missing', async () => {
+  const all = { mode: 'live', type: 'paybill', shortcode: '600000', key: 'k', secret: 's', passkey: 'p' }, names = { shortcode: 'Paybill or store number', key: 'consumer key', secret: 'consumer secret', passkey: 'passkey' };
+  for (const k in names) {
+    env.DB.raw.exec("DELETE FROM settings WHERE key='mpesa'");
+    const r = await call('/a/settings', { business: 'T', mpesa: { ...all, [k]: '' } });
+    assert.ok(r.body.mpesa.endsWith('Still missing: ' + names[k] + '.'), r.body.mpesa); assert.equal((await info(MAC)).mpesa, false);
+  }
+  assert.match((await call('/a/settings', { business: 'T', mpesa: all })).body.mpesa, /accepted the consumer key and secret/); assert.equal((await info(MAC)).mpesa, true);
+});
+
+test('the customer page is told which package adds time', async () => {
+  const left = async () => ((await info(MAC)).me.expires_at - clock) / 36e5;
+  await (await paid(MAC, 1)).cb(); assert.equal((await info(MAC)).me.adds, 1);
+  await (await paid(MAC, 1)).cb(); assert.ok(await left() > 47);
+  await (await paid(MAC, 2)).cb(); assert.equal((await info(MAC)).me.adds, 2); assert.equal(await left(), 24);
+  const { codes } = (await call('/a/vouchers', { package_id: 1, count: 1 })).body;
+  await login(MAC2, { voucher: codes[0] }); assert.equal((await info(MAC2)).me.adds, 0);
+  await (await paid(MAC2, 1)).cb(); assert.equal(((await info(MAC2)).me.expires_at - clock) / 36e5, 24); // a voucher is never extended
+});
+
+test('customers of a removed member keep paid time on a new device address, and nothing new starts', async () => {
+  const juma = await asMember(); await as(juma, async () => { await call('/a/routers', { name: 'Juma', iface: 'wlan1' }); await call('/a/settings', { business: 'J', mpesa: { shortcode: '1', key: 'a', secret: 'b', passkey: 'c' } }); });
+  router = raw('SELECT * FROM routers WHERE owner_id=2'); await sync(`H,${MAC},10.5.50.10`, `H,${MAC2},10.5.50.11`);
+  const { codes } = (await as(juma, () => call('/a/vouchers', { package_id: 4, count: 1 }))).body;
+  await (await paid(MAC, 4)).cb(); const end = (await info(MAC)).me.expires_at;
+  await call('/a/members/2', { action: 'remove' });
+  assert.equal((await login(MAC2, { voucher: codes[0] })).status, 403);
+  assert.equal((await call('/p/pay', { router: router.id, mac: MAC2, phone: '0712345678', package: 4 })).status, 403);
+  const page = await info(MAC2); assert.deepEqual([page.packages, page.mpesa], [[], false]);
+  assert.equal((await login(MAC2, { voucher: 'SLP1' })).status, 200); assert.equal((await info(MAC2)).me.expires_at, end);
+  assert.deepEqual(await sync(`H,${MAC2},10.5.50.11`), [`L,${MAC2},10.5.50.11,3000k`]);
+});
+
+test('a removed router cannot hand its late payment to another owner', async () => {
+  const juma = await asMember(), old = router, p = await paid(MAC), gone = () => call('/a/routers/' + old.id, null, { method: 'DELETE' });
+  assert.equal((await gone()).status, 409); // the customer may be typing the PIN
+  await p.cb(1032); assert.equal((await gone()).status, 200);
+  await as(juma, () => call('/a/routers', { name: 'Juma', iface: 'wlan1' }));
+  router = raw('SELECT * FROM routers'); assert.equal(router.owner_id, 2); assert.notEqual(router.id, old.id);
+  await sync(`H,${MAC},10.5.50.10`); await p.cb(); // M-Pesa reports success after all
+  assert.deepEqual(await sync(`H,${MAC},10.5.50.10`), []);
+  await as(juma, () => call('/a/routers', { name: 'Second', iface: 'wlan2' })); assert.equal(raw('SELECT COUNT(*) n FROM routers').n, 2); // same millisecond
+});
+
+test('installing on another interface first clears the old one', async () => {
+  await call('/a/routers/' + router.id, { name: 'Shop', iface: 'ether5' });
+  const s = (await call(`/r/${router.token}/install.rsc`)).body, at = t => { const i = s.indexOf(t); assert.ok(i > 0, t); return i; };
+  assert.ok(at('could not download') < at('hotspot remove [find where name="spotbill" interface!=$sbIf]'));
+  for (const [off, on] of [['/ip hotspot remove', '/ip hotspot add '], ['/ip pool remove [find where name="spotbill"]', '/ip pool add name=spotbill '], ['/ip dhcp-server remove', '/ip dhcp-server add'], ['/ip address remove', '/ip address add']]) assert.ok(at(off) < at(on), on);
+});
+
 test('disconnect kicks the device and keeps it out', async () => {
   await (await paid(MAC)).cb(); await (await paid(MAC, 2)).cb();
   await sync(`A,${MAC},10.5.50.10,sb-5000k,0,0`);

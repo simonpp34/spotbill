@@ -117,6 +117,13 @@ const REMOVE = `:do { /system scheduler remove [find where name="spotbill-timer"
 :do { [[:parse "/ipv6 firewall filter remove [find where comment=\\"spotbill\\"]"]] } on-error={}
 `;
 
+const REMOVE_NET = `:do { /ip dhcp-server remove [find where name="spotbill"] } on-error={}
+:do { /ip dhcp-server network remove [find where comment="spotbill"] } on-error={}
+:do { /ip pool remove [find where name="spotbill"] } on-error={}
+:do { /ip address remove [find where comment="spotbill"] } on-error={}
+:do { /ip firewall nat remove [find where comment="spotbill"] } on-error={}
+`;
+
 export function installScript(r, origin, pass) {
   const host = new URL(origin).hostname, base = `${origin}/r/${r.token}`;
   const policy = 'ftp,read,write,policy,test';
@@ -139,6 +146,12 @@ export function installScript(r, origin, pass) {
 :foreach f in={${['login.html', 'status.html', ...Object.keys(REDIRECT_PAGES)].map(f => `"${f}"`).join(';')}} do={
   :do { /tool fetch url=("${base}/" . $f) dst-path=($sbDir . "/" . $f) check-certificate=$sbCert } on-error={ :error "SpotBill: could not download the customer page. Nothing was changed. Check the internet and the SITE address, then try again." }
 }
+
+# The customer interface was changed on the website: take SpotBill off the old one
+:do { /ip hotspot remove [find where name="spotbill" interface!=$sbIf] } on-error={}
+:do { /ip hotspot set [find where profile="spotbill" interface!=$sbIf] profile=default } on-error={}
+:if ([:len [/ip address find where comment="spotbill" interface!=$sbIf]] > 0) do={
+${REMOVE_NET}}
 
 # Address, DHCP and NAT, only when the interface has no address yet
 :if ([:len [/ip address find where interface=$sbIf]] = 0) do={
@@ -194,12 +207,7 @@ export const uninstallScript = r => `# SpotBill remover for: ${r.name}
 ${REMOVE}:do { /ip hotspot remove [find where name="spotbill"] } on-error={}
 :do { /ip hotspot set [find where profile="spotbill"] profile=default } on-error={}
 :do { /ip hotspot profile remove [find where name="spotbill"] } on-error={}
-:do { /ip dhcp-server remove [find where name="spotbill"] } on-error={}
-:do { /ip dhcp-server network remove [find where comment="spotbill"] } on-error={}
-:do { /ip pool remove [find where name="spotbill"] } on-error={}
-:do { /ip address remove [find where comment="spotbill"] } on-error={}
-:do { /ip firewall nat remove [find where comment="spotbill"] } on-error={}
-:foreach i in=[/ip firewall filter find where comment~"^spotbill-off "] do={ /ip firewall filter set $i disabled=no comment=[:pick [/ip firewall filter get $i comment] 13 200] }
+${REMOVE_NET}:foreach i in=[/ip firewall filter find where comment~"^spotbill-off "] do={ /ip firewall filter set $i disabled=no comment=[:pick [/ip firewall filter get $i comment] 13 200] }
 :foreach d in={"spotbill";"flash/spotbill"} do={
   :do { /file remove [find where name~("^" . $d . "/")] } on-error={}
   :do { /file remove [find where name=$d] } on-error={}

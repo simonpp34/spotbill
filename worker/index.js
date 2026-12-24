@@ -192,6 +192,8 @@ export async function sync(env, router, body, now) {
 
 // ---------- M-Pesa ----------
 const settings = async (env, owner) => Object.fromEntries((await all(env, 'SELECT key,value FROM settings WHERE owner_id=?', owner)).map(r => [r.key, JSON.parse(r.value)]));
+const LIPA = { shortcode: 'Paybill or store number', key: 'consumer key', secret: 'consumer secret', passkey: 'passkey' };
+const lacks = m => Object.keys(LIPA).filter(k => !m?.[k]).map(k => LIPA[k]); // what is still missing before customers can pay
 const mpesaUrl = (env, m) => env.MPESA_BASE || (m.mode === 'live' ? 'https://api.safaricom.co.ke' : 'https://sandbox.safaricom.co.ke');
 
 async function mpesaToken(env, m) {
@@ -212,7 +214,7 @@ async function mpesaCall(env, m, path, extra) {
 async function pay(env, origin, b) {
   const router = await routerOf(env, b.router), mac = presentOf(router, b.mac), phone = phoneOf(b.phone), pkg = await packageOf(env, b.package, router.owner_id);
   const { mpesa: m, business } = await settings(env, router.owner_id);
-  if (!m?.key || !m.secret || !m.passkey || !m.shortcode) throw new Bad(503, 'M-Pesa payments are not set up yet. Use a voucher or ask the owner.');
+  if (lacks(m).length) throw new Bad(503, 'M-Pesa payments are not set up yet. Use a voucher or ask the owner.');
   await limit(env, 'stk:' + phone, 2, 6e4, 'A request was just sent to this phone. Wait one minute, then try again.');
   await limit(env, 'stk-day:' + phone, 10, DAY, 'Too many requests to this phone today. Use a voucher or ask the owner.');
   await limit(env, 'stk-mac:' + mac, 3, 6e4, 'Wait one minute, then try again.');
@@ -291,12 +293,12 @@ async function portal(env, req, url, path) {
   const now = Date.now();
   if (path === 'info') {
     const router = await routerOf(env, url.searchParams.get('router')), mac = macOf(url.searchParams.get('mac'));
-    const s = await settings(env, router.owner_id), a = await currentFor(env, router.id, mac, now);
+    const s = await settings(env, router.owner_id), a = await currentFor(env, router.id, mac, now), open = !!await isOpen(env, router.owner_id);
     const blocked = !a && !!await one(env, 'SELECT 1 FROM accounts WHERE router_id=? AND mac=? AND paused=1 AND expires_at>? LIMIT 1', router.id, mac, now);
     return {
-      business: s.business || 'WiFi', support: s.support || '', mpesa: !!s.mpesa?.key, now, blocked,
-      packages: await all(env, 'SELECT id,name,mbps,price,hours,cap_mb FROM packages WHERE owner_id=? AND active=1 ORDER BY mbps, price', router.owner_id),
-      me: a && view(a, JSON.parse(router.live)[mac], now)
+      business: s.business || 'WiFi', support: s.support || '', mpesa: open && !lacks(s.mpesa).length, now, blocked,
+      packages: open ? await all(env, 'SELECT id,name,mbps,price,hours,cap_mb FROM packages WHERE owner_id=? AND active=1 ORDER BY mbps, price', router.owner_id) : [],
+      me: a && { ...view(a, JSON.parse(router.live)[mac], now), adds: a.kind === 'mpesa' ? a.package_id : 0 } // paying for this package adds time, see settle()
     };
   }
   if (path === 'pay' && req.method === 'GET') {
@@ -310,9 +312,9 @@ async function portal(env, req, url, path) {
   }
   if (req.method !== 'POST') throw new Bad(404, 'Not found');
   const b = await req.json().catch(() => ({}));
-  // A removed admin sells nothing new. Customers who already paid keep their time.
-  if (!await isOpen(env, (await routerOf(env, b.router)).owner_id)) throw new Bad(403, 'This WiFi no longer sells internet. Contact the owner.');
-  if (path === 'pay') return pay(env, url.origin, b);
+  // A removed admin sells nothing new. Customers whose time already started keep it, also on a new device address.
+  const mustBeOpen = async () => { if (!await isOpen(env, (await routerOf(env, b.router)).owner_id)) throw new Bad(403, 'This WiFi no longer sells internet. Contact the owner.'); };
+  if (path === 'pay') { await mustBeOpen(); return pay(env, url.origin, b); }
   if (path === 'login') {
     const router = await routerOf(env, b.router), mac = presentOf(router, b.mac), tries = `login:${router.id}:${mac}`;
     await limit(env, tries, 10, 3e5, 'Too many wrong tries. Wait five minutes.');
@@ -324,6 +326,7 @@ async function portal(env, req, url, path) {
       throw new Bad(403, b.voucher ? 'That code is not valid.' : 'Wrong username or password.');
     if (a.paused) throw new Bad(403, 'This account was disconnected. Contact the owner.');
     if (a.expires_at && a.expires_at <= now) throw new Bad(403, b.voucher ? 'This code has expired.' : 'This account has expired. Contact the owner to renew.');
+    if (!a.expires_at) await mustBeOpen();
     // One device at a time: signing in on a new device moves the account there.
     await run(env, 'UPDATE accounts SET router_id=?, mac=?, activated_at=?, expires_at=COALESCE(expires_at,?) WHERE id=?', router.id, mac, now, now + a.hours * 36e5, a.id);
     await run(env, 'DELETE FROM limits WHERE key=?', tries); // only wrong tries count
@@ -442,6 +445,7 @@ async function admin(env, req, url, [what, id]) {
     if (req.method === 'DELETE') {
       const { n } = await one(env, "SELECT COUNT(*) n FROM accounts WHERE router_id=? AND (expires_at>? OR kind='pppoe')", Number(id), now);
       if (n) throw new Bad(409, `${n} ${n === 1 ? 'customer still has' : 'customers still have'} time left or a PPPoE login on this router. Replacing the hardware? Keep this entry and run its install command on the new MikroTik.`);
+      if (await one(env, "SELECT 1 FROM payments WHERE status='pending' AND router_id=? LIMIT 1", Number(id))) throw new Bad(409, 'A customer is paying on this router right now. Try again in 15 minutes.');
       await env.DB.batch([q(env, 'UPDATE accounts SET router_id=NULL, mac=NULL WHERE router_id=?', Number(id)), q(env, 'DELETE FROM routers WHERE id=?', Number(id))]);
       return { ok: true };
     }
@@ -451,7 +455,8 @@ async function admin(env, req, url, [what, id]) {
     if (iface === 'bridge' && !b.admin_mac) throw new Bad(400, 'Enter your computer\'s MAC address. "bridge" is usually your own network too, and you would be locked out.');
     const mac = b.admin_mac ? macOf(String(b.admin_mac).trim().replace(/-/g, ':')) : '';
     if (id) await run(env, 'UPDATE routers SET name=?, iface=?, admin_mac=? WHERE id=?', name, iface, mac, Number(id));
-    else await run(env, 'INSERT INTO routers (owner_id,name,iface,admin_mac,token) VALUES (?,?,?,?,?)', me, name, iface, mac, randomHex(20));
+    // The number is the time, so a deleted router's number never goes to another owner: a late payment or an old customer page may still use it.
+    else await run(env, 'INSERT INTO routers (id,owner_id,name,iface,admin_mac,token) SELECT MAX(?,COALESCE(MAX(id),0)+1),?,?,?,?,? FROM routers', now, me, name, iface, mac, randomHex(20));
     return { ok: true };
   }
 
@@ -465,8 +470,8 @@ async function admin(env, req, url, [what, id]) {
     if (next.type === 'till' && next.shortcode && !next.till) throw new Bad(400, 'Enter the till number too.');
     const put = (k, v) => q(env, 'INSERT INTO settings (owner_id,key,value) VALUES (?,?,?) ON CONFLICT(owner_id,key) DO UPDATE SET value=excluded.value', me, k, JSON.stringify(v));
     await env.DB.batch([put('business', String(b.business || '').trim().slice(0, 40)), put('support', String(b.support || '').trim().slice(0, 20)), put('mpesa', next)]);
-    if (!next.key || !next.secret) return { ok: true, mpesa: 'M-Pesa keys are still missing.' };
-    return { ok: true, mpesa: await mpesaToken(env, next).then(() => 'M-Pesa accepted the keys.', e => 'Saved, but: ' + e.message) };
+    if (lacks(next).length) return { ok: true, mpesa: 'Customers cannot pay by M-Pesa yet. Still missing: ' + lacks(next).join(', ') + '.' };
+    return { ok: true, mpesa: await mpesaToken(env, next).then(() => 'M-Pesa accepted the consumer key and secret. Make one small payment to check the number and passkey.', e => 'Saved, but: ' + e.message) };
   }
   throw new Bad(404, 'Not found');
 }

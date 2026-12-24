@@ -81,6 +81,7 @@ footer a{color:inherit;display:inline-block;padding:10px}
       <button role="tab" id="t-voucher" aria-controls="voucher" aria-selected="false">Voucher</button>
       <button role="tab" id="t-user" aria-controls="user" aria-selected="false">Sign in</button>
     </div>
+    <p id="swap" class="note" style="margin:0 0 16px" hidden></p>
     <form id="pay" role="tabpanel" aria-labelledby="t-pay">
       <div id="lanes" role="radiogroup" aria-label="Choose a package"></div>
       <label class="f" for="phone">M-Pesa phone number</label>
@@ -127,6 +128,7 @@ function when(t) {
 
 function draw() {
   var me = info.me;
+  swap();
   document.title = el('biz').textContent = info.business;
   el('sub').textContent = online && me ? 'You can use the internet now' : info.mpesa ? 'Pay, use a voucher or sign in to get online' : 'Use a voucher or sign in to get online';
   el('me').hidden = el('more').hidden = !(online && me);
@@ -140,7 +142,7 @@ function draw() {
     el('mslow').hidden = !me.slowed;
     el('mslow').textContent = 'You used today\'s ' + data(me.cap_mb) + '. Full speed returns at midnight, or buy a package now.';
   }
-  if (!el('lanes').children.length) {
+  if (!el('lanes').onchange) {
     var top = Math.max.apply(null, info.packages.map(function (p) { return p.mbps; }));
     info.packages.forEach(function (p, i) {
       var l = document.createElement('label'); l.className = 'lane'; l.style.setProperty('--w', p.mbps / top * 100 + '%');
@@ -160,10 +162,18 @@ function chosen() { var r = document.querySelector('[name=pkg]:checked'); return
 function price() {
   document.querySelectorAll('.lane').forEach(function (l) { l.classList.toggle('on', l.querySelector('input').checked); });
   var p = chosen(); el('paygo').textContent = p ? 'Pay KES ' + p.price : 'Pay';
+  swap();
+}
+// Only the same package bought again by M-Pesa adds time. Say so before the customer pays.
+function swap() {
+  var me = online && info && info.me, p = !el('pay').hidden && chosen();
+  el('swap').hidden = !me;
+  if (me) el('swap').textContent = p && p.id === me.adds ? 'Adds ' + span(p.hours) + ' to the time you have left.' : 'This starts now. Your time left on ' + me.plan + ' is not added and keeps running down.';
 }
 function tab(id) {
   fail();
   ['pay', 'voucher', 'user'].forEach(function (t) { el(t).hidden = t !== id; el('t-' + t).setAttribute('aria-selected', t === id); el('t-' + t).tabIndex = t === id ? 0 : -1; });
+  swap();
 }
 document.querySelector('.tabs').onclick = function (e) { if (e.target.id) tab(e.target.id.slice(2)); };
 document.querySelector('.tabs').onkeydown = function (e) {

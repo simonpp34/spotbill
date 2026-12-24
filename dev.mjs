@@ -40,13 +40,13 @@ const me = '02:00:00:00:00:01', dev = n => '4C:5E:0C:10:20:' + n;
 const { token } = await post('/a/login', { site: 'admin', username: 'admin', password: env.ADMIN_PASSWORD });
 await post('/a/members', { name: 'Juma Net', username: 'juma-net', password: 'demo-member' }, token);
 await post('/a/routers', { name: 'Main MikroTik', iface: 'bridge', admin_mac: 'AA:BB:CC:DD:EE:FF' }, token);
+const { id: router, token: key } = env.DB.raw.prepare('SELECT id, token FROM routers').get();
 await post('/a/settings', { business: 'Mtaa WiFi', support: '0700 000 000', mpesa: { type: 'paybill', shortcode: '174379', key: 'demo', secret: 'demo', passkey: 'demo' } }, token);
 await post('/a/accounts', { username: 'jane', password: 'jane1', package_id: 3 }, token);
-await post('/a/accounts', { kind: 'pppoe', username: 'kamau-shop', password: 'shop1', package_id: 2, router_id: 1 }, token);
+await post('/a/accounts', { kind: 'pppoe', username: 'kamau-shop', password: 'shop1', package_id: 2, router_id: router }, token);
 const { codes } = await post('/a/vouchers', { package_id: 2, count: 4 }, token);
 
 // ---------- pretend MikroTik: speaks the same lines as worker/routeros.js, every 3 seconds ----------
-const key = env.DB.raw.prepare('SELECT token FROM routers').get().token;
 const hosts = new Map([[me, '10.5.50.10'], [dev('A1'), '10.5.50.21'], [dev('A2'), '10.5.50.22'], [dev('A3'), '10.5.50.23'], [dev('A4'), '10.5.50.24']]);
 const active = new Map();
 const ppp = new Map(); // logins stored on the router; each is a customer router that is always dialled in
@@ -70,9 +70,9 @@ async function tick() {
   }
 }
 await tick();
-await post('/p/login', { router: 1, mac: dev('A1'), username: 'jane', password: 'jane1' });
-await post('/p/login', { router: 1, mac: dev('A2'), voucher: codes[0] });
-await post('/p/pay', { router: 1, mac: dev('A3'), phone: '0722111222', package: 1 });
+await post('/p/login', { router, mac: dev('A1'), username: 'jane', password: 'jane1' });
+await post('/p/login', { router, mac: dev('A2'), voucher: codes[0] });
+await post('/p/pay', { router, mac: dev('A3'), phone: '0722111222', package: 1 });
 setInterval(tick, 3000);
 http.createServer(async (req, res) => {
   const on = active.has(me), page = req.url.startsWith('/status') || !on;
