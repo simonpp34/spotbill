@@ -37,7 +37,7 @@ Then set your own prices, hours and daily caps under Packages. The starting valu
 There are two websites. The admin website is `https://YOUR-GITHUB-NAME.github.io/REPOSITORY-NAME/` and only accepts the username `admin`. Its Members page adds and removes people who use SpotBill on their own MikroTik. Members sign in at the same address with `members/` at the end. Each member has their own routers, packages, vouchers, customers, payments and M-Pesa details. A new member starts with a copy of the main admin's packages.
 
 - **Removing a member** signs them out and stops their sales. Customers who already paid stay online until their time ends. Nothing is deleted, and **Add back** undoes it.
-- **Everyone shares one server.** The free plan's limit of about 8 MikroTiks counts all members together.
+- **Everyone shares one server.** The free plan's limits (see below) count all members together.
 - **Members' devices and money are private.** The main admin sees them only after the member presses **Invite main admin** under Settings, can never change them, and loses access when the member presses **Stop sharing**. The Members page always shows how many MikroTiks each member has.
 - **Members still trust you with their data.** Their M-Pesa keys and customer list are in your Cloudflare database, which you can open directly in your Cloudflare account.
 - **Upgrading a database made before this existed:** run `npx wrangler d1 execute spotbill --remote --file upgrade-admins.sql` once, then the same with `schema.sql`, then `npx wrangler deploy`.
@@ -57,7 +57,7 @@ There are two websites. The admin website is `https://YOUR-GITHUB-NAME.github.io
 - **RouterOS older than 7.5:** the installer has to open the billing server's shared Cloudflare addresses, so skilled non-payers may reach some other sites. Update the router if you can.
 - **Timing:** changes reach the router within about 10 seconds. A device can go slightly over its cap in that time.
 - **If the billing server or your internet is down,** connected devices stay connected and nobody new can join.
-- **Free plan limits:** about 8 MikroTiks. More needs Cloudflare's paid plan. If the daily quota runs out, nobody new can join until 3 am Kenyan time and expired customers stay online.
+- **Free plan limits, all members together:** about 8 MikroTiks, and about 150 customers with time left at once. More needs Cloudflare's paid plan. If the daily quota runs out, then until 3 am Kenyan time nobody new can join, someone who just paid may have to wait, expired customers stay online, and you and your members cannot sign in.
 - **MAC copying:** a skilled person can copy a paying device's address. Every MAC-based hotspot has this weakness.
 - **Customer page says "Cannot reach the payment server":** check that the router's DNS works. If it does, run `/ip hotspot walled-garden ip add action=accept dst-host=YOUR-WORKER.workers.dev comment=spotbill-extra`. This also lets non-payers reach other sites on the same Cloudflare addresses, so use it only if needed.
 - **After changing the customer page** on GitHub, run the install command again to copy it to the router.

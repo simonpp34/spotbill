@@ -1,7 +1,9 @@
 import { installScript, uninstallScript, REDIRECT_PAGES } from './routeros.js';
 
 const SLOW_KBPS = 200;            // speed after the daily cap
-const FLUSH = 5e6;                // write usage every 5 MB: D1 free plan allows 100,000 row writes a day
+// Usage not yet added to an account waits in routers.live, which is saved with every report, so nothing is lost by adding it rarely:
+// every 2% of the daily cap, between 5 and 100 MB. The D1 free plan allows 100,000 row writes a day, for all routers together.
+const flushAt = a => a.cap_mb ? Math.min(1e8, Math.max(5e6, a.cap_mb * 2e4)) : 1e8;
 const DAY = 864e5, EAT = 3 * 36e5; // days start at midnight Kenyan time
 export const dayOf = t => Math.floor((t + EAT) / DAY);
 
@@ -138,7 +140,7 @@ export async function sync(env, router, body, now) {
     if (o && o.id === a.id && o.day === day) e.pend += o.pend; else if (o) flush(o);
     delete old[key];
     const used = usedToday(a, e, day);
-    if (e.pend >= FLUSH) { flush(e); e.pend = 0; }
+    if (e.pend >= flushAt(a)) { flush(e); e.pend = 0; }
     live[key] = e;
     return { used, delta };
   };

@@ -115,6 +115,26 @@ test('buying the same package again adds time and a fresh cap', async () => {
   assert.deepEqual(await sync(`A,${MAC},10.5.50.10,sb-200k,0,0`), [`L,${MAC},10.5.50.10,10000k`]);
 });
 
+test('heavy use is written rarely, for the daily database limit, and still counts every byte', async () => {
+  const macs = [1, 2, 3, 4, 5].map(i => 'AA:BB:CC:00:01:0' + i), real = env.DB; let writes = 0;
+  clock = dayOf(clock) * 864e5 - 3 * 36e5; // midnight in Kenya
+  for (const m of macs) env.DB.raw.prepare("INSERT INTO accounts (kind,username,package_id,router_id,mac,created_at,activated_at,expires_at) VALUES ('mpesa',?,1,?,?,0,?,?)").run(m, router.id, m, clock, clock + 2 * 864e5);
+  env.DB = { raw: real.raw, prepare: real.prepare, batch: l => { writes += l.length; return real.batch(l); } };
+  for (let i = 1; i <= 1000; i++) await sync(...macs.map(m => `A,${m},10.5.50.10,sb-3000k,0,${i * 4.9e6}`));
+  assert.ok(writes < 1000 + 5 * 60, writes + ' writes'); // one for each report, then about 50 for each of 5 customers
+  for (const m of macs) assert.equal((await info(m)).me.used_mb, 4900);
+});
+
+test('paying again gives a fresh cap on a small package too', async () => {
+  await call('/a/packages', { name: 'Mini', mbps: 3, price: 10, hours: 24, cap_mb: 60 });
+  const id = raw("SELECT id FROM packages WHERE name='Mini'").id;
+  await (await paid(MAC, id)).cb();
+  assert.deepEqual(await sync(`A,${MAC},10.5.50.10,sb-3000k,0,61000000`), [`L,${MAC},10.5.50.10,200k`]);
+  await (await paid(MAC, id)).cb();
+  assert.equal((await info(MAC)).me.used_mb, 0);
+  assert.deepEqual(await sync(`A,${MAC},10.5.50.10,sb-200k,0,0`), [`L,${MAC},10.5.50.10,3000k`]);
+});
+
 test('disconnect kicks the device and keeps it out', async () => {
   await (await paid(MAC)).cb(); await (await paid(MAC, 2)).cb();
   await sync(`A,${MAC},10.5.50.10,sb-5000k,0,0`);
