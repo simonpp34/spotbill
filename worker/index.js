@@ -295,10 +295,11 @@ async function portal(env, req, url, path) {
     const router = await routerOf(env, url.searchParams.get('router')), mac = macOf(url.searchParams.get('mac'));
     const s = await settings(env, router.owner_id), a = await currentFor(env, router.id, mac, now), open = !!await isOpen(env, router.owner_id);
     const blocked = !a && !!await one(env, 'SELECT 1 FROM accounts WHERE router_id=? AND mac=? AND paused=1 AND expires_at>? LIMIT 1', router.id, mac, now);
+    // The owner does not want customers to know about the daily cap, so nothing about it or about data used is sent here.
     return {
       business: s.business || 'WiFi', support: s.support || '', mpesa: open && !lacks(s.mpesa).length, now, blocked,
-      packages: open ? await all(env, 'SELECT id,name,mbps,price,hours,cap_mb FROM packages WHERE owner_id=? AND active=1 ORDER BY mbps, price', router.owner_id) : [],
-      me: a && { ...view(a, JSON.parse(router.live)[mac], now), adds: a.kind === 'mpesa' ? a.package_id : 0 } // paying for this package adds time, see settle()
+      packages: open ? await all(env, 'SELECT id,name,mbps,price,hours FROM packages WHERE owner_id=? AND active=1 ORDER BY mbps, price', router.owner_id) : [],
+      me: a && { plan: a.plan, mbps: a.mbps, expires_at: a.expires_at, adds: a.kind === 'mpesa' ? a.package_id : 0 } // paying for this package adds time, see settle()
     };
   }
   if (path === 'pay' && req.method === 'GET') {

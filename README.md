@@ -30,7 +30,7 @@ You need a GitHub account, a free Cloudflare account, and a Safaricom Daraja acc
 5. **M-Pesa.** Sign in on the admin website with the username `admin` and your admin password. Open Settings. Enter your Paybill or Till, consumer key, consumer secret and passkey. Start in Testing mode. Switch to Live after Safaricom approves your app ("Go live" on developer.safaricom.co.ke).
 6. **MikroTik.** On the admin website open MikroTik, add it, and paste the command it shows into the router's terminal.
 
-Then set your own prices, hours and daily caps under Packages. The starting values are examples.
+Then set your own prices, hours and daily caps under Packages. The starting values are examples. The customer page does not mention the daily cap.
 
 ## Other admins
 

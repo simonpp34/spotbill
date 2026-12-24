@@ -78,7 +78,8 @@ http.createServer(async (req, res) => {
   const on = active.has(me), page = req.url.startsWith('/status') || !on;
   if (page && on !== req.url.startsWith('/status')) return res.writeHead(302, { location: on ? '/status' : '/login' }).end();
   if (!page) return res.writeHead(302, { location: '/status' }).end();
+  const dst = new URL(req.url, 'http://localhost').searchParams.get('dst') || '';
   const html = await (await fetch(`${API}/r/${key}/login.html`)).text();
-  res.setHeader('content-type', TYPES.html).end(html.replace('$(logged-in)', on ? 'yes' : 'no').replace('$(mac)', me).replace('$(link-status)', 'http://localhost:8788/status'));
+  res.setHeader('content-type', TYPES.html).end(html.replace('$(logged-in)', on ? 'yes' : 'no').replace('$(mac)', me).replace('$(link-status)', 'http://localhost:8788/status').replace('$(link-orig-esc)', encodeURIComponent(dst)));
 }).listen(8788);
 console.log(`Admin:    ${API}  (username: admin, password: ${env.ADMIN_PASSWORD})\nMembers:  ${API}/members/  (username: juma-net, password: demo-member)\nCustomer: http://localhost:8788\nVouchers to try: ${codes.slice(1).join(' ')}\nPhone numbers ending in 00 pretend to cancel.`);

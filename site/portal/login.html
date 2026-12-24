@@ -5,73 +5,92 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="cache-control" content="no-store">
+<meta name="theme-color" content="#0a2b20">
 <title>WiFi</title>
 <style>
-:root{--bg:#eef3f0;--card:#fff;--ink:#0e1f1a;--soft:#52655e;--line:#cfdad5;--go:#007a3d;--go-ink:#fff;--sun:#ffc629;--sun-ink:#2b2000;--bad:#b3261e;--bad-bg:#fdeceb;--top:#0b2e22;--top-ink:#f2fbf6}
-@media (prefers-color-scheme:dark){:root{--bg:#0b1512;--card:#14221d;--ink:#e9f3ee;--soft:#a3b7ae;--line:#2c4038;--go:#2fbf71;--go-ink:#04170d;--bad:#ff9d95;--bad-bg:#3a1a18;--top:#0f2a20}}
+:root{color-scheme:light dark;--bg:#f2f5f0;--card:#fff;--ink:#0b1f18;--soft:#54675e;--line:#d8e2db;--go:#0a7a42;--go-ink:#fff;--go-bg:#dff3e7;--sun:#ffc629;--sun-ink:#2b2000;--sun-bg:#fff1c7;--sun-txt:#6d4a00;--bad:#b3261e;--bad-bg:#fde9e7;--top:#0a2b20;--top-ink:#d3e6dd}
+@media (prefers-color-scheme:dark){:root{--bg:#0a1310;--card:#121e19;--ink:#e9f3ee;--soft:#9fb5ab;--line:#2a3e35;--go:#3ccb80;--go-ink:#04170d;--go-bg:#143826;--sun-bg:#3a2f0d;--sun-txt:#ffd766;--bad:#ff9d95;--bad-bg:#3b1b18;--top:#0e251c}}
 *{box-sizing:border-box;margin:0}
 [hidden]{display:none!important}
-body{font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink);min-height:100vh;-webkit-text-size-adjust:100%}
-header{background:var(--top);color:var(--top-ink);padding:22px 20px 66px}
+body{font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink);min-height:100vh;-webkit-text-size-adjust:100%;-webkit-tap-highlight-color:transparent}
+/* Rings of WiFi spreading from the corner, as on the admin website. */
+header{background:var(--top) repeating-radial-gradient(circle at 100% 0,transparent 0 30px,#ffffff10 31px 33px);color:var(--top-ink);padding:30px 22px 74px;border-radius:0 0 30px 30px}
 header>div,main{max-width:460px;margin:0 auto}
-header p{opacity:.85}
-h1{font-size:26px;line-height:1.15;letter-spacing:-.02em;font-weight:800;overflow-wrap:anywhere}
-main{padding:0 14px 32px;margin-top:-48px}
-section{background:var(--card);border-radius:16px;padding:18px;margin-bottom:12px;box-shadow:0 1px 2px #0002}
-h2{font-size:18px;letter-spacing:-.01em}
-#more{margin-bottom:12px}
-.tabs{display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:4px;background:var(--bg);border-radius:12px;padding:4px;margin-bottom:16px}
-.tabs button{font:inherit;font-size:15px;font-weight:600;min-height:44px;border:0;border-radius:9px;background:none;color:var(--soft);cursor:pointer}
-.tabs [aria-selected=true]{background:var(--card);color:var(--ink);box-shadow:0 1px 3px #0003}
-/* A package is a lane: the yellow runs as far as its speed. */
-.lane{position:relative;display:flex;align-items:center;gap:12px;min-height:74px;padding:10px 14px;border:2px solid var(--line);border-radius:14px;margin-bottom:8px;overflow:hidden;cursor:pointer}
-.lane i{position:absolute;left:0;bottom:0;height:6px;background:var(--line);width:var(--w)}
+header>div{display:flex;align-items:center;gap:14px}
+header>div>div{min-width:0}
+.logo{flex:none;width:50px;height:50px;padding:11px;border-radius:16px;background:var(--sun)}
+svg{fill:none;stroke-linecap:round;stroke-linejoin:round}
+h1{font-size:27px;line-height:1.12;letter-spacing:-.03em;font-weight:800;color:#fff;overflow-wrap:anywhere}
+main{padding:0 14px 32px;margin-top:-50px}
+section{background:var(--card);border-radius:24px;padding:20px 18px;margin-bottom:12px;box-shadow:0 1px 2px #0b1f180f,0 10px 30px #0b1f1812}
+h2{font-size:20px;letter-spacing:-.02em}
+#more{margin-bottom:14px}
+.tabs{display:grid;grid-template-columns:1fr 1fr 1fr;gap:4px;background:var(--bg);border-radius:16px;padding:4px;margin-bottom:18px}
+.tabs button{font:inherit;font-size:15px;font-weight:650;min-height:46px;border:0;border-radius:12px;background:none;color:var(--soft);cursor:pointer;transition:background .15s,color .15s}
+.tabs [aria-selected=true]{background:var(--card);color:var(--ink);box-shadow:0 1px 4px #0b1f1826}
+/* A package is a lane: the yellow runs as far, and moves as quickly, as its speed. */
+.lane{position:relative;display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:4px 12px;padding:14px 16px 16px;border:2px solid var(--line);border-radius:18px;margin-bottom:10px;cursor:pointer;transition:border-color .15s,background .15s}
 .lane input{position:absolute;opacity:0;inset:0;width:100%;height:100%;cursor:pointer}
-.lane.on{border-color:var(--ink)}
-.lane.on i{background:var(--sun)}
+.lane.on{border-color:var(--go);background:var(--go-bg)}
 .lane:focus-within{outline:3px solid var(--sun);outline-offset:2px}
-.speed{font-size:36px;font-weight:800;letter-spacing:-.04em;line-height:1;min-width:52px;text-align:right;font-variant-numeric:tabular-nums}
-.speed+div{flex:1;min-width:0}
-.lane small{display:block;color:var(--soft);font-size:14px}
-.lane b{white-space:nowrap;font-size:17px}
-label.f{display:block;font-weight:600;font-size:15px;margin:14px 0 6px}
-input.t{width:100%;font:inherit;font-size:18px;min-height:52px;padding:0 14px;border:2px solid var(--line);border-radius:12px;background:var(--card);color:var(--ink)}
-input.t:focus{outline:3px solid var(--sun);outline-offset:1px;border-color:var(--ink)}
-#code{text-transform:uppercase;letter-spacing:.14em;font-weight:700}
-.go{width:100%;font:inherit;font-size:18px;font-weight:700;min-height:56px;margin-top:14px;border:0;border-radius:12px;background:var(--go);color:var(--go-ink);cursor:pointer}
-.go:focus-visible,.tabs button:focus-visible{outline:3px solid var(--sun);outline-offset:2px}
-.go:disabled{opacity:.6}
-.msg{border-radius:12px;padding:12px 14px;margin-bottom:12px;background:var(--bad-bg);color:var(--bad);font-weight:600}
-.wait{text-align:center;padding:26px 18px}
+.lane:active{transform:scale(.99)}
+.speed{font-size:42px;font-weight:800;letter-spacing:-.05em;line-height:1;min-width:52px;font-variant-numeric:tabular-nums}
+.lane small{display:block;color:var(--soft);font-size:14px;line-height:1.35}
+.lane div b{font-weight:650}
+.lane>b{white-space:nowrap;font-size:19px;letter-spacing:-.02em}
+.road{grid-column:1/-1;height:8px;border-radius:4px;background:var(--line);overflow:hidden;margin-top:8px}
+.road i{display:block;height:100%;width:var(--w);border-radius:4px;background:var(--soft);opacity:.45;overflow:hidden}
+.on .road i{background:var(--sun);opacity:1}
+.on .road i::after{content:"";display:block;height:100%;width:calc(100% + 48px);margin-left:-48px;background:repeating-linear-gradient(90deg,#2b200033 0 14px,transparent 14px 48px);animation:drive var(--t) linear infinite}
+@keyframes drive{to{transform:translateX(48px)}}
+label.f{display:block;font-weight:650;font-size:15px;margin:16px 0 6px}
+input.t{width:100%;font:inherit;font-size:19px;min-height:56px;padding:0 16px;border:2px solid var(--line);border-radius:16px;background:var(--card);color:var(--ink)}
+input.t:focus{outline:0;border-color:var(--go);box-shadow:0 0 0 4px var(--go-bg)}
+input::placeholder{color:var(--soft);opacity:.7}
+#code{text-transform:uppercase;letter-spacing:.14em;font-weight:700;text-align:center;font-size:22px}
+.pass{position:relative}
+.pass input{padding-right:80px}
+.pass button{position:absolute;right:6px;top:6px;height:44px;padding:0 14px;border:0;background:none;font:inherit;font-weight:650;color:var(--soft);cursor:pointer}
+.go{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;font:inherit;font-size:19px;font-weight:750;min-height:60px;margin-top:16px;border:0;border-radius:18px;background:var(--go);color:var(--go-ink);cursor:pointer;transition:transform .1s}
+.go:active{transform:scale(.98)}
+.go:focus-visible,button:focus-visible{outline:3px solid var(--sun);outline-offset:2px}
+.go:disabled{opacity:.75}
+.go:disabled::before{content:"";width:18px;height:18px;border-radius:50%;border:3px solid;border-right-color:transparent;animation:spin .7s linear infinite}
+@keyframes spin{to{transform:rotate(1turn)}}
+.msg{border-radius:18px;padding:14px 16px;margin-bottom:12px;background:var(--bad-bg);color:var(--bad);font-weight:650}
+.wait{text-align:center;padding:34px 20px 26px}
 .wait p{color:var(--soft);margin-top:6px}
-.run{height:6px;border-radius:3px;background:var(--line);margin:18px 0 0;overflow:hidden}
-.run i{display:block;height:100%;width:35%;background:var(--sun);border-radius:3px;animation:run 1.3s ease-in-out infinite}
-@keyframes run{from{transform:translateX(-100%)}to{transform:translateX(290%)}}
-@media (prefers-reduced-motion:reduce){.run i{animation:none;width:100%}}
-.yes{display:flex;align-items:center;gap:10px;font-size:28px;font-weight:800;letter-spacing:-.02em;color:var(--go);margin-bottom:14px}
-.yes circle{fill:var(--go)}.yes path{fill:none;stroke:var(--go-ink);stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round}
-.now{display:flex;justify-content:space-between;align-items:baseline;gap:12px}
-.now strong{font-size:22px;font-weight:800;letter-spacing:-.03em}
-.bar{height:12px;border-radius:6px;background:var(--bg);overflow:hidden;margin:14px 0 8px}
-.bar i{display:block;height:100%;background:var(--go)}
-.slow .bar i{background:var(--sun)}
-.note{background:var(--sun);color:var(--sun-ink);border-radius:10px;padding:10px 12px;margin-top:12px;font-weight:600}
+.ping{position:relative;width:76px;height:76px;margin:8px auto 26px;padding:19px;border-radius:26px;background:var(--sun)}
+.ping::before,.ping::after{content:"";position:absolute;inset:0;border-radius:26px;border:3px solid var(--sun);animation:ping 2s ease-out infinite}
+.ping::after{animation-delay:1s}
+@keyframes ping{to{transform:scale(1.8);opacity:0}}
+ol{list-style:none;padding:0;display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:26px;font-size:14px;font-weight:650;color:var(--soft)}
+ol li::before{content:"";display:block;height:6px;border-radius:3px;background:var(--line);margin-bottom:8px}
+ol .done::before{background:var(--go)}
+ol .now{color:var(--ink)}
+ol .now::before{background:var(--sun);animation:glow 1s ease-in-out infinite alternate}
+@keyframes glow{to{opacity:.35}}
+#me{text-align:center;padding-top:22px}
+.yes{display:inline-flex;align-items:center;gap:8px;font-size:17px;font-weight:750;color:var(--go);background:var(--go-bg);border-radius:99px;padding:7px 16px 7px 9px;margin-bottom:14px}
+.yes circle{fill:var(--go)}.yes path{stroke:var(--go-ink);stroke-width:2.6}
+#me p{color:var(--soft)}
+#again{margin-top:18px;min-height:48px;padding:0 20px;border:2px solid var(--line);border-radius:16px;background:none;color:inherit;font:inherit;font-weight:650;cursor:pointer}
+.note{background:var(--sun-bg);color:var(--sun-txt);border-radius:14px;padding:12px 14px;margin-top:16px;font-weight:650}
 .soft{color:var(--soft)}
-.hint{font-size:14px;margin-top:8px}
+.hint{font-size:15px;margin-top:10px}
 footer{text-align:center;color:var(--soft);font-size:15px}
-footer a{color:inherit;display:inline-block;padding:10px}
+footer a{color:var(--ink);font-weight:650;display:inline-block;padding:12px 8px}
+@media (prefers-reduced-motion:reduce){*,::before,::after{animation:none!important;transition:none!important}}
 </style>
 </head>
-<body data-in="$(logged-in)" data-mac="$(mac)" data-status="$(link-status)" data-api="__API__" data-router="__ROUTER__">
-<header><div><h1 id="biz">WiFi</h1><p id="sub">Loading…</p></div></header>
+<body data-in="$(logged-in)" data-mac="$(mac)" data-status="$(link-status)" data-orig="$(link-orig-esc)" data-api="__API__" data-router="__ROUTER__">
+<header><div><svg class="logo" viewBox="0 0 24 24" stroke="#2b2000" stroke-width="2.6" aria-hidden="true"><path d="M2.5 9.6a13.6 13.6 0 0 1 19 0M6 13.2a8.6 8.6 0 0 1 12 0M9.3 16.6a4 4 0 0 1 5.4 0M12 20h.01"/></svg><div><h1 id="biz">WiFi</h1><p id="sub">Loading…</p></div></div></header>
 <main>
-  <section id="wait" class="wait" hidden role="status"><h2 id="wt"></h2><p id="wp"></p><div class="run"><i></i></div></section>
+  <section id="wait" class="wait" hidden role="status"><div class="ping"><svg viewBox="0 0 24 24" stroke="#2b2000" stroke-width="2.2" aria-hidden="true"><path d="M2.5 9.6a13.6 13.6 0 0 1 19 0M6 13.2a8.6 8.6 0 0 1 12 0M9.3 16.6a4 4 0 0 1 5.4 0M12 20h.01"/></svg></div><h2 id="wt"></h2><p id="wp"></p><ol id="steps"><li>Request sent</li><li>Enter your PIN</li><li>Connected</li></ol></section>
   <section id="me" hidden>
-    <h2 class="yes"><svg viewBox="0 0 24 24" width="34" height="34" aria-hidden="true"><circle cx="12" cy="12" r="12"/><path d="M6.5 12.5l3.7 3.7 7.3-8"/></svg>Connected</h2>
-    <div class="now"><strong id="mspeed"></strong><span id="mplan" class="soft"></span></div>
-    <div class="bar"><i id="mbar"></i></div>
-    <p id="mused"></p><p id="mend" class="soft"></p>
-    <p id="mslow" class="note" hidden></p>
+    <h2 class="yes"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><circle cx="12" cy="12" r="12"/><path d="M6.5 12.5l3.7 3.7 7.3-8"/></svg>Connected</h2>
+    <p>You are online. You can close this page.</p>
+    <button type="button" id="again">Buy more time</button>
   </section>
   <p id="err" class="msg" role="alert" hidden></p>
   <section id="buy" hidden>
@@ -98,7 +117,7 @@ footer a{color:inherit;display:inline-block;padding:10px}
       <label class="f" for="name">Username</label>
       <input class="t" id="name" autocomplete="username" autocapitalize="none" spellcheck="false" required>
       <label class="f" for="pass">Password</label>
-      <input class="t" id="pass" type="password" autocomplete="current-password" required>
+      <div class="pass"><input class="t" id="pass" type="password" autocomplete="current-password" required><button type="button" id="peek" aria-label="Show password">Show</button></div>
       <button class="go">Sign in</button>
     </form>
   </section>
@@ -118,13 +137,9 @@ async function api(path, body, left) {
   return j;
 }
 function fail(m) { el('err').textContent = m || ''; el('err').hidden = !m; if (m) el('err').scrollIntoView({ block: 'center' }); }
-function wait(title, text) { el('wait').hidden = !title; el('buy').hidden = !!title; el('wt').textContent = title || ''; el('wp').textContent = text || ''; if (title) { fail(); scrollTo(0, 0); } }
-function data(mb) { return mb >= 1000 ? +(mb / 1000).toFixed(1) + ' GB' : mb + ' MB'; }
+// step: how far a payment is. 1 = waiting for the PIN, 2 = paid, waiting for the router. None for vouchers and sign-ins.
+function wait(title, text, step) { el('steps').hidden = !step; [].forEach.call(el('steps').children, function (l, i) { l.className = i < step ? 'done' : i === step ? 'now' : ''; }); el('wait').hidden = !title; el('buy').hidden = !!title; el('wt').textContent = title || ''; el('wp').textContent = text || ''; if (title) { fail(); scrollTo(0, 0); } }
 function span(h) { return h % 720 === 0 ? h / 720 + (h === 720 ? ' month' : ' months') : h % 24 === 0 ? h / 24 + (h === 24 ? ' day' : ' days') : h + (h === 1 ? ' hour' : ' hours'); }
-function when(t) {
-  var d = new Date(t), n = new Date(info.now), days = Math.round((new Date(d).setHours(0, 0, 0, 0) - n.setHours(0, 0, 0, 0)) / 864e5);
-  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + (days === 0 ? ' today' : days === 1 ? ' tomorrow' : ' on ' + d.toLocaleDateString([], { day: 'numeric', month: 'long' }));
-}
 
 function draw() {
   var me = info.me;
@@ -132,25 +147,15 @@ function draw() {
   document.title = el('biz').textContent = info.business;
   el('sub').textContent = online && me ? 'You can use the internet now' : info.mpesa ? 'Pay, use a voucher or sign in to get online' : 'Use a voucher or sign in to get online';
   el('me').hidden = el('more').hidden = !(online && me);
-  if (online && me) {
-    el('mspeed').textContent = me.slowed ? '200 Kb/s' : me.mbps + ' Mb/s';
-    el('mplan').textContent = me.plan;
-    el('me').className = me.slowed ? 'slow' : '';
-    el('mbar').style.width = (me.cap_mb ? Math.min(100, me.used_mb / me.cap_mb * 100) : 0) + '%';
-    el('mused').textContent = me.cap_mb ? data(me.used_mb) + ' of ' + data(me.cap_mb) + ' used today' : data(me.used_mb) + ' used today, no daily limit';
-    el('mend').textContent = 'Ends at ' + when(me.expires_at);
-    el('mslow').hidden = !me.slowed;
-    el('mslow').textContent = 'You used today\'s ' + data(me.cap_mb) + '. Full speed returns at midnight, or buy a package now.';
-  }
   if (!el('lanes').onchange) {
-    var top = Math.max.apply(null, info.packages.map(function (p) { return p.mbps; }));
+    var top = Math.max.apply(null, info.packages.map(function (p) { return p.mbps; })), same = online && me && info.packages.some(function (p) { return p.id === me.adds; }); // online: start on the package that adds time
     info.packages.forEach(function (p, i) {
-      var l = document.createElement('label'); l.className = 'lane'; l.style.setProperty('--w', p.mbps / top * 100 + '%');
-      l.innerHTML = '<input type="radio" name="pkg"><span class="speed"></span><div>Mb/s <span class="soft"></span><small></small></div><b></b><i></i>';
-      var r = l.querySelector('input'); r.value = p.id; r.checked = i === 0;
-      l.querySelector('.speed').textContent = p.mbps; l.querySelector('.soft').textContent = p.name;
-      l.querySelector('small').textContent = span(p.hours) + ', ' + (p.cap_mb ? data(p.cap_mb) + ' a day' : 'no daily limit');
-      l.querySelector('b').textContent = 'KES ' + p.price;
+      var l = document.createElement('label'); l.className = 'lane'; l.style.setProperty('--w', p.mbps / top * 100 + '%'); l.style.setProperty('--t', Math.min(6, Math.max(.35, 6 / p.mbps)) + 's');
+      l.innerHTML = '<input type="radio" name="pkg"><span class="speed"></span><div>Mb/s <b></b><small></small></div><b></b><span class="road"><i></i></span>';
+      var r = l.querySelector('input'); r.value = p.id; r.checked = same ? p.id === me.adds : i === 0;
+      l.querySelector('.speed').textContent = p.mbps; l.querySelector('div b').textContent = p.name;
+      l.querySelector('small').textContent = span(p.hours);
+      l.querySelector('.lane > b').textContent = 'KES ' + p.price;
       el('lanes').append(l);
     });
     el('lanes').onchange = price; price();
@@ -182,12 +187,20 @@ document.querySelector('.tabs').onkeydown = function (e) {
   tab(n.id.slice(2)); n.focus();
 };
 
+// Online: get out of the way. A browser goes on to the website the customer asked for. A phone's WiFi pop-up was only
+// asking a test address, so it loads the short "Connected" page: the phone then checks the internet again and closes the pop-up.
+var TEST = /generate_?204|gen_?204|captive\.|captive-?portal|hotspot-?detect|connectivity-?check|detectportal|connecttest|msftncsi|wifistub|library\/test\/success/i;
+function onward(step) {
+  wait('Connected', 'You are online.', step && 3);
+  var to = ''; try { to = decodeURIComponent(D.orig); } catch (e) { /* not an address */ }
+  location.replace(/^https?:\/\//i.test(to) && !TEST.test(to) ? to : D.status + '#done');
+}
 // The router switches this device on by itself. Ask the router, not the server, whether it has.
-async function connect() {
-  wait('Connecting you…', 'This takes about 10 seconds. Keep this page open.');
+async function connect(step) {
+  wait('Connecting you…', 'This takes about 10 seconds. Keep this page open.', step);
   for (var i = 0; i < 30; i++) {
     await sleep(2);
-    try { if (new DOMParser().parseFromString(await (await fetch(D.status, { cache: 'no-store' })).text(), 'text/html').body.dataset.in === 'yes') return location.replace(D.status); } catch (e) { /* WiFi blinked, ask again */ }
+    try { if (new DOMParser().parseFromString(await (await fetch(D.status, { cache: 'no-store' })).text(), 'text/html').body.dataset.in === 'yes') return onward(step); } catch (e) { /* WiFi blinked, ask again */ }
   }
   wait(); fail('Your package is active, but the router is slow to answer. Turn WiFi off and on, then open this page again.');
 }
@@ -204,17 +217,19 @@ async function login(body) {
   await api('login', body);
   if (online) location.reload(); else await connect();
 }
+el('again').onclick = function () { this.hidden = true; el('buy').hidden = false; };
+el('peek').onclick = function () { var see = el('pass').type === 'password'; el('pass').type = see ? 'text' : 'password'; this.textContent = see ? 'Hide' : 'Show'; this.setAttribute('aria-label', see ? 'Hide password' : 'Show password'); };
 submit('voucher', function () { return login({ voucher: el('code').value }); });
 submit('user', function () { return login({ username: el('name').value, password: el('pass').value }); });
 submit('pay', async function () {
   var p = chosen(), id = (await api('pay', { router: D.router, mac: D.mac, phone: el('phone').value, package: p.id })).payment;
   try { localStorage.phone = el('phone').value; } catch (e) { /* storage is off in some WiFi pop-ups */ }
-  wait('Check your phone', 'Enter your M-Pesa PIN to pay KES ' + p.price + '.');
+  wait('Check your phone', 'Enter your M-Pesa PIN to pay KES ' + p.price + '.', 1);
   for (var i = 0; i < 60; i++) {
     await sleep(3);
     var s; try { s = await api('pay?id=' + id); } catch (e) { continue; }
     if (s.status === 'failed') throw new Error(s.error || 'The payment did not go through. Try again.');
-    if (s.status === 'paid') { if (online) return location.reload(); return connect(); }
+    if (s.status === 'paid') { if (online) return location.reload(); return connect(2); }
   }
   throw new Error('No answer from M-Pesa yet. If you paid, you will be connected automatically. Do not pay twice.');
 });
@@ -225,7 +240,8 @@ submit('pay', async function () {
     try { info = await api('info?router=' + D.router + '&mac=' + encodeURIComponent(D.mac)); break; }
     catch (e) { fail(e.message); el('sub').textContent = 'Trying again…'; await sleep(4); }
   }
-  fail(); draw(); el('buy').hidden = false;
+  fail(); draw(); el('buy').hidden = !!(online && info.me);
+  if (online && location.hash === '#done') setTimeout(function () { window.close(); }, 1500); // most browsers ignore this, some pop-ups obey
   if (info.blocked) fail('This device was disconnected by the owner.' + (info.support ? ' Call ' + info.support + '.' : ''));
   if (!online && info.me) connect();
   if (online) setInterval(async function () { try { var had = info.me; info = await api('info?router=' + D.router + '&mac=' + encodeURIComponent(D.mac)); draw(); if (had && !info.me) location.reload(); } catch (e) { /* next round */ } }, 20000);

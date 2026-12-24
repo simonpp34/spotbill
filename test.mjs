@@ -15,6 +15,7 @@ const call = async (path, body, { method = body ? 'POST' : 'GET', auth = true } 
 };
 const sync = async (...lines) => { clock += 10_000; const r = await call(`/r/${router.token}/sync`, ['V,7.16,hAP', ...lines].join('\n')); assert.equal(r.status, 200); return r.body.split('\n').slice(0, -1); };
 const info = async mac => (await call(`/p/info?router=${router.id}&mac=${mac}`)).body;
+const seen = async mac => (await call('/a/online')).body.rows.find(r => r.mac === mac); // what the owner sees of a device
 const paid = async (mac, pkg = 1) => {
   clock += 61_000;
   const p = (await call('/p/pay', { router: router.id, mac, phone: '0712345678', package: pkg })).body.payment;
@@ -90,27 +91,36 @@ test('daily cap slows to 200k, midnight restores the speed', async () => {
   await sync(`A,${MAC},10.5.50.10,sb-3000k,1000000,4000000000`);
   assert.deepEqual(await sync(`A,${MAC},10.5.50.10,sb-3000k,1000000,4998000000`), []);
   assert.deepEqual(await sync(`A,${MAC},10.5.50.10,sb-3000k,1000000,4999000000`), [`L,${MAC},10.5.50.10,200k`]);
-  assert.equal((await info(MAC)).me.slowed, true);
+  assert.equal((await seen(MAC)).slowed, true);
   assert.deepEqual(await sync(`A,${MAC},10.5.50.10,sb-200k,10,10`), []); // new session, counter restarted
   assert.deepEqual(await sync(`H,${MAC},10.5.50.10`), [`L,${MAC},10.5.50.10,200k`]); // reconnecting does not reset the cap
   clock = (dayOf(clock) + 1) * 864e5 - 3 * 36e5;
   assert.deepEqual(await sync(`A,${MAC},10.5.50.10,sb-200k,20,20`), [`L,${MAC},10.5.50.10,3000k`]);
 });
 
+test('a customer is never told about the daily cap, also not when slowed', async () => {
+  await (await paid(MAC)).cb();
+  await sync(`A,${MAC},10.5.50.10,sb-3000k,0,5000000000`);
+  const page = await info(MAC);
+  assert.equal((await seen(MAC)).slowed, true);
+  assert.deepEqual(Object.keys(page.me).sort(), ['adds', 'expires_at', 'mbps', 'plan']);
+  assert.ok(page.packages.length); for (const p of page.packages) assert.deepEqual(Object.keys(p).sort(), ['hours', 'id', 'mbps', 'name', 'price']);
+  assert.doesNotMatch(readFileSync(new URL('./site/portal/login.html', import.meta.url), 'utf8'), /cap_mb|used_mb|slowed|limit|200 Kb|\bGB\b/i);
+});
+
 test('small usage survives a session ending', async () => {
   await (await paid(MAC)).cb();
   for (let i = 0; i < 3; i++) { await sync(`A,${MAC},10.5.50.10,sb-3000k,0,3000000`); await sync(`H,${MAC},10.5.50.10`); }
-  assert.equal((await info(MAC)).me.used_mb, 9);
+  assert.equal((await seen(MAC)).used_mb, 9);
 });
 
 test('buying the same package again adds time and a fresh cap', async () => {
   await (await paid(MAC)).cb();
   const first = (await info(MAC)).me.expires_at;
   await sync(`A,${MAC},10.5.50.10,sb-3000k,0,5000000000`);
-  assert.equal((await info(MAC)).me.slowed, true);
+  assert.equal((await seen(MAC)).slowed, true);
   await (await paid(MAC)).cb();
-  const me = (await info(MAC)).me;
-  assert.equal(me.expires_at, first + 24 * 36e5); assert.equal(me.slowed, false);
+  assert.equal((await info(MAC)).me.expires_at, first + 24 * 36e5); assert.equal((await seen(MAC)).slowed, false);
   await (await paid(MAC, 3)).cb();
   assert.deepEqual(await sync(`A,${MAC},10.5.50.10,sb-200k,0,0`), [`L,${MAC},10.5.50.10,10000k`]);
 });
@@ -122,7 +132,7 @@ test('heavy use is written rarely, for the daily database limit, and still count
   env.DB = { raw: real.raw, prepare: real.prepare, batch: l => { writes += l.length; return real.batch(l); } };
   for (let i = 1; i <= 1000; i++) await sync(...macs.map(m => `A,${m},10.5.50.10,sb-3000k,0,${i * 4.9e6}`));
   assert.ok(writes < 1000 + 5 * 60, writes + ' writes'); // one for each report, then about 50 for each of 5 customers
-  for (const m of macs) assert.equal((await info(m)).me.used_mb, 4900);
+  for (const m of macs) assert.equal((await seen(m)).used_mb, 4900);
 });
 
 test('paying again gives a fresh cap on a small package too', async () => {
@@ -131,7 +141,7 @@ test('paying again gives a fresh cap on a small package too', async () => {
   await (await paid(MAC, id)).cb();
   assert.deepEqual(await sync(`A,${MAC},10.5.50.10,sb-3000k,0,61000000`), [`L,${MAC},10.5.50.10,200k`]);
   await (await paid(MAC, id)).cb();
-  assert.equal((await info(MAC)).me.used_mb, 0);
+  assert.equal((await seen(MAC)).used_mb, 0);
   assert.deepEqual(await sync(`A,${MAC},10.5.50.10,sb-200k,0,0`), [`L,${MAC},10.5.50.10,3000k`]);
 });
 
@@ -236,7 +246,7 @@ test('M-Pesa keys never leave the server and an empty box keeps them', async () 
 test('customer page uses only real hotspot variables', () => {
   // RouterOS replaces every $(...) it finds, scripts included.
   const used = readFileSync(new URL('./site/portal/login.html', import.meta.url), 'utf8').match(/\$\([^)]*\)/g);
-  assert.deepEqual([...new Set(used)].sort(), ['$(link-status)', '$(logged-in)', '$(mac)']);
+  assert.deepEqual([...new Set(used)].sort(), ['$(link-orig-esc)', '$(link-status)', '$(logged-in)', '$(mac)']);
 });
 
 test('router files', async () => {
@@ -295,7 +305,7 @@ test('one device guessing does not block the others', async () => {
 test('logging out between reports does not hide usage', async () => {
   await (await paid(MAC)).cb();
   for (let i = 0; i < 6; i++) await sync(`G,${MAC},1000000,999000000`, `H,${MAC},10.5.50.10`);
-  assert.equal((await info(MAC)).me.slowed, true);
+  assert.equal((await seen(MAC)).slowed, true);
   assert.deepEqual(await sync(`H,${MAC},10.5.50.10`), [`L,${MAC},10.5.50.10,200k`]);
 });
 
@@ -303,7 +313,7 @@ test('a session that ends is counted once', async () => {
   await (await paid(MAC)).cb();
   await sync(`A,${MAC},10.5.50.10,sb-3000k,0,100000000`);
   await sync(`G,${MAC},0,102000000`, `A,${MAC},10.5.50.10,sb-3000k,0,5000000`);
-  assert.equal((await info(MAC)).me.used_mb, 107);
+  assert.equal((await seen(MAC)).used_mb, 107);
 });
 
 test('paying while on a voucher does not put the money on the voucher', async () => {

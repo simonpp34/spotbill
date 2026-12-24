@@ -13,12 +13,13 @@
 <script src="app.js"></script>
 <script>
 let members = [];
+const letter = r => esc([...r.name.trim()][0]?.toUpperCase());
 // The side list holds only members who invited the main admin. With no invites it is not shown at all.
 SITE.before = async () => {
   members = (await api('members')).filter(r => !r.main);
   const seen = members.filter(r => r.shared);
   $('#invited').hidden = !seen.length;
-  $('#invited div').innerHTML = seen.map(r => `<a href="#view/${r.id}">${esc(r.name)}</a>`).join('');
+  $('#invited div').innerHTML = seen.map(r => `<a href="#view/${r.id}"><i class="face" style="font-style:normal">${letter(r)}</i><span>${esc(r.name)}</span></a>`).join('');
 };
 pages.members = async () => {
   acts.add = () => ask('New member', '<label>Business name<small>Their customers see this on the payment page. They can change it.</small><input name="name" required maxlength="40"></label><label>Username<input name="username" required maxlength="32" autocapitalize="none" autocomplete="off"></label><label>Password<small>8 characters or more.</small><input name="password" required minlength="8" autocomplete="off"></label>', 'Add member', async f => { await api('members', f); toast('Member added. Give them the members website, the username and the password.'); });
@@ -26,15 +27,15 @@ pages.members = async () => {
   acts.remove = id => ask('Remove this member?', '<p>They are signed out and cannot sign in, and their customers cannot buy or use vouchers. Customers who already paid stay online until their time ends. Nothing is deleted, so you can add the member back later.</p>', 'Remove', () => api('members/' + id, { action: 'remove' }), true);
   acts.copy = copy;
   acts.restore = async id => { await api('members/' + id, { action: 'restore' }); toast('Member added back. Their old password works again.'); show(); };
-  return head('Members', '<button class="btn main" data-do="add">New member</button>') + '<p class="soft" style="margin:-8px 0 16px;max-width:70ch">You see a member\'s devices and money only after they invite you.</p>'
-    + table('1.4fr 1fr 330px', ['Business', 'Username', ''], members.map(r => `<div class="row"><div><strong>${esc(r.name)}</strong><small>Added ${when(r.created_at)}</small>${r.active ? '' : '<span class="tag off">Removed</span>'}</div><div>${esc(r.username)}</div>
-      <div class="end">${r.shared ? `<a class="btn link" href="#view/${r.id}">View</a>` : ''}${r.active ? `<button class="btn" data-do="newpass" data-id="${r.id}">New password</button><button class="btn danger" data-do="remove" data-id="${r.id}">Remove</button>` : `<button class="btn" data-do="restore" data-id="${r.id}">Add back</button>`}</div></div>`), empty('No members yet', 'Add someone who wants to use SpotBill on their own MikroTik.'))
+  return head('Members', add('New member'), 'You see a member\'s devices and money only after they invite you.')
+    + table('1.4fr 1fr 330px', ['Business', 'Username', ''], members.map(r => `<div class="row">${who(letter(r), esc(r.name), 'Added ' + when(r.created_at))}<div>${esc(r.username)}${r.active ? '' : ' <span class="tag off">Removed</span>'}</div>
+      <div class="end">${r.shared ? `<a class="btn link" href="#view/${r.id}">View</a>` : ''}${r.active ? `<button class="btn" data-do="newpass" data-id="${r.id}">New password</button><button class="btn danger" data-do="remove" data-id="${r.id}">Remove</button>` : `<button class="btn" data-do="restore" data-id="${r.id}">Add back</button>`}</div></div>`), empty('No members yet', 'Add someone who wants to use SpotBill on their own MikroTik.', 'members'))
     + `<div class="card"><h2>Members sign in here</h2><code>${esc(new URL('members/', location.href.split('#')[0]))}</code><button class="btn" data-do="copy">Copy</button></div>`;
 };
 pages.view = async id => {
   const q = '?member=' + encodeURIComponent(id), [d, pays] = await Promise.all([api('online' + q), api('payments' + q)]), nothing = () => '';
-  return head(esc(members.find(r => r.id === +id)?.name)) + '<p class="soft" style="margin:-8px 0 16px">This member invited you. You can look, but not change anything.</p>'
-    + deviceList(d, nothing, empty('No devices yet', 'This member has no customers with time left.')) + '<h2 style="margin:22px 0 10px">Payments</h2>' + paymentList(pays, nothing);
+  return head(esc(members.find(r => r.id === +id)?.name), '', 'This member invited you. You can look, but not change anything.')
+    + deviceList(d, nothing, empty('No devices yet', 'This member has no customers with time left.', 'devices')) + '<h2 class="sub">Payments</h2>' + paymentList(pays, nothing);
 };
 start();
 </script>
