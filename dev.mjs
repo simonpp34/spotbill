@@ -1,0 +1,76 @@
+// Local demo: the real server and pages, with a pretend MikroTik and a pretend M-Pesa. No money moves.
+//   http://localhost:8787  admin website (password: demo-password)
+//   http://localhost:8788  what a customer sees when joining the WiFi
+import http from 'node:http';
+import { readFile } from 'node:fs/promises';
+import worker from './worker/index.js';
+import { openDb } from './dev-db.mjs';
+
+const API = 'http://localhost:8787';
+const env = { DB: openDb(), ADMIN_PASSWORD: 'demo-password', SITE: API, MPESA_BASE: API + '/daraja' };
+const TYPES = { html: 'text/html', js: 'text/javascript' };
+const read = async req => { let b = ''; for await (const c of req) b += c; return b; };
+
+// ---------- pretend M-Pesa: the customer "enters the PIN" after 4 seconds; numbers ending in 00 cancel ----------
+function daraja(path, body) {
+  if (path.includes('/oauth/')) return { access_token: 'demo' };
+  if (path.includes('/stkpushquery/')) return { errorCode: '500.001.1001', errorMessage: 'The transaction is being processed' };
+  const id = 'ws_' + Date.now(), no = String(body.PhoneNumber).endsWith('00');
+  setTimeout(() => fetch(body.CallBackURL, { method: 'POST', body: JSON.stringify({ Body: { stkCallback: { CheckoutRequestID: id, ResultCode: no ? 1032 : 0, ResultDesc: no ? 'Request cancelled by user' : 'OK', CallbackMetadata: no ? undefined : { Item: [{ Name: 'Amount', Value: body.Amount }, { Name: 'MpesaReceiptNumber', Value: 'SLO' + id.slice(-7) }] } } } }) }), 4000);
+  return { ResponseCode: '0', CheckoutRequestID: id };
+}
+
+http.createServer(async (req, res) => {
+  const body = await read(req), path = req.url.split('?')[0];
+  if (path.startsWith('/daraja/')) return res.setHeader('content-type', 'application/json').end(JSON.stringify(daraja(path, body && JSON.parse(body))));
+  if (/^\/(a|p|r|cb)\//.test(path)) {
+    const r = await worker.fetch(new Request(API + req.url, { method: req.method, headers: { authorization: req.headers.authorization || '' }, body: body || undefined }), env);
+    return res.writeHead(r.status, Object.fromEntries(r.headers)).end(await r.text());
+  }
+  if (path === '/config.js') return res.setHeader('content-type', TYPES.js).end(`window.API = '${API}';`);
+  const file = { '/': 'index.html', '/portal/login.html': 'portal/login.html' }[path];
+  if (!file) return res.writeHead(404).end();
+  res.setHeader('content-type', TYPES.html).end(await readFile(new URL('./site/' + file, import.meta.url)));
+}).listen(8787);
+const post = async (path, body, token) => (await fetch(API + path, { method: 'POST', headers: { authorization: 'Bearer ' + token }, body: JSON.stringify(body) })).json();
+
+// ---------- demo data ----------
+const me = '02:00:00:00:00:01', dev = n => '4C:5E:0C:10:20:' + n;
+const { token } = await post('/a/login', { password: env.ADMIN_PASSWORD });
+await post('/a/routers', { name: 'Main MikroTik', iface: 'bridge', admin_mac: 'AA:BB:CC:DD:EE:FF' }, token);
+await post('/a/settings', { business: 'Mtaa WiFi', support: '0700 000 000', mpesa: { type: 'paybill', shortcode: '174379', key: 'demo', secret: 'demo', passkey: 'demo' } }, token);
+await post('/a/accounts', { username: 'jane', password: 'jane1', package_id: 3 }, token);
+const { codes } = await post('/a/vouchers', { package_id: 2, count: 4 }, token);
+
+// ---------- pretend MikroTik: speaks the same lines as worker/routeros.js, every 3 seconds ----------
+const key = env.DB.raw.prepare('SELECT token FROM routers').get().token;
+const hosts = new Map([[me, '10.5.50.10'], [dev('A1'), '10.5.50.21'], [dev('A2'), '10.5.50.22'], [dev('A3'), '10.5.50.23'], [dev('A4'), '10.5.50.24']]);
+const active = new Map();
+let gone = [];
+const end = mac => { const a = active.get(mac); if (a) gone.push(`G,${mac},${Math.round(a.down / 9)},${Math.round(a.down)}`); active.delete(mac); };
+async function tick() {
+  for (const [mac, a] of active) a.down += parseInt(a.user.slice(3)) * 125 * 3 * (mac === me ? 1 : Math.random());
+  const lines = ['V,7.16.2,hAP ax2 (demo)', ...gone];
+  gone = [];
+  for (const [mac, a] of active) lines.push(`A,${mac},${hosts.get(mac)},${a.user},${Math.round(a.down / 9)},${Math.round(a.down)}`);
+  for (const [mac, ip] of hosts) if (!active.has(mac)) lines.push(`H,${mac},${ip}`);
+  const out = await (await fetch(`${API}/r/${key}/sync`, { method: 'POST', body: lines.join('\n') })).text();
+  for (const l of out.split('\n').filter(Boolean)) {
+    const [cmd, mac, , rate] = l.split(',');
+    end(mac);
+    if (cmd === 'L') active.set(mac, { user: 'sb-' + rate, down: 0 });
+  }
+}
+await tick();
+await post('/p/login', { router: 1, mac: dev('A1'), username: 'jane', password: 'jane1' });
+await post('/p/login', { router: 1, mac: dev('A2'), voucher: codes[0] });
+await post('/p/pay', { router: 1, mac: dev('A3'), phone: '0722111222', package: 1 });
+setInterval(tick, 3000);
+http.createServer(async (req, res) => {
+  const on = active.has(me), page = req.url.startsWith('/status') || !on;
+  if (page && on !== req.url.startsWith('/status')) return res.writeHead(302, { location: on ? '/status' : '/login' }).end();
+  if (!page) return res.writeHead(302, { location: '/status' }).end();
+  const html = await (await fetch(`${API}/r/${key}/login.html`)).text();
+  res.setHeader('content-type', TYPES.html).end(html.replace('$(logged-in)', on ? 'yes' : 'no').replace('$(mac)', me).replace('$(link-status)', 'http://localhost:8788/status'));
+}).listen(8788);
+console.log(`Admin:    ${API}  (password: ${env.ADMIN_PASSWORD})\nCustomer: http://localhost:8788\nVouchers to try: ${codes.slice(1).join(' ')}\nPhone numbers ending in 00 pretend to cancel.`);

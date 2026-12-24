@@ -1,0 +1,16 @@
+name = "spotbill"
+main = "worker/index.js"
+compatibility_date = "2026-11-01"
+
+[vars]
+# Where GitHub Pages serves the site folder, without a slash at the end.
+SITE = "https://simonpp34.github.io/spotbill"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "spotbill"
+database_id = "PASTE-DATABASE-ID"
+
+# Checks unfinished M-Pesa payments every minute, in case a callback was lost.
+[triggers]
+crons = ["* * * * *"]

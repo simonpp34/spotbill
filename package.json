@@ -1,0 +1,9 @@
+{
+  "name": "spotbill",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node dev.mjs",
+    "test": "node --test test.mjs"
+  }
+}

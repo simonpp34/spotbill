@@ -1,0 +1,413 @@
+import { installScript, uninstallScript, REDIRECT_PAGES } from './routeros.js';
+
+const SLOW_KBPS = 200;            // speed after the daily cap
+const FLUSH = 5e6;                // write usage every 5 MB: D1 free plan allows 100,000 row writes a day
+const DAY = 864e5, EAT = 3 * 36e5; // days start at midnight Kenyan time
+export const dayOf = t => Math.floor((t + EAT) / DAY);
+
+class Bad extends Error { constructor(status, msg, retry) { super(msg); this.status = status; this.retry = retry; } }
+const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization,content-type', 'access-control-allow-methods': 'GET,POST,DELETE' };
+const json = (v, status = 200) => new Response(JSON.stringify(v), { status, headers: { ...CORS, 'content-type': 'application/json', 'cache-control': 'no-store' } });
+const text = (v, type = 'text/plain') => new Response(v, { headers: { 'content-type': type + '; charset=utf-8', 'cache-control': 'no-store' } });
+
+const q = (env, sql, ...a) => env.DB.prepare(sql).bind(...a);
+const one = (env, sql, ...a) => q(env, sql, ...a).first();
+const all = async (env, sql, ...a) => (await q(env, sql, ...a).all()).results;
+const run = (env, sql, ...a) => q(env, sql, ...a).run();
+
+const hex = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+const randomHex = n => hex(crypto.getRandomValues(new Uint8Array(n)));
+const enc = s => new TextEncoder().encode(s);
+
+// ---------- input checks ----------
+const macOf = v => { const m = String(v || '').toUpperCase(); if (!/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(m)) throw new Bad(400, 'Device address missing. Reconnect to the WiFi and try again.'); return m; };
+export const phoneOf = v => {
+  const m = String(v || '').replace(/[\s()+-]/g, '').match(/^(?:254|0)?([17]\d{8})$/);
+  if (!m) throw new Bad(400, 'Enter a Safaricom number like 0712 345 678.');
+  return '254' + m[1];
+};
+const intOf = (v, lo, hi, what) => { const n = Number(v); if (v === '' || v == null || !Number.isInteger(n) || n < lo || n > hi) throw new Bad(400, `${what} must be a whole number from ${lo} to ${hi}.`); return n; };
+const strOf = (v, max, what) => { const s = String(v ?? '').trim(); if (!s || s.length > max) throw new Bad(400, `${what} is required (up to ${max} characters).`); return s; };
+// Only devices the router has just reported may pay or sign in, so nobody can do it from outside the WiFi.
+const presentOf = (router, v) => {
+  const mac = macOf(v);
+  if (!JSON.parse(router.live)[mac] && !(mac in JSON.parse(router.hosts))) throw new Bad(409, 'The router has not seen this device yet. Turn WiFi off and on, then try again.', true);
+  return mac;
+};
+const routerOf = async (env, id) => (await one(env, 'SELECT * FROM routers WHERE id=?', Number(id) || 0)) || bad(404, 'This router is not registered.');
+const packageOf = async (env, id) => (await one(env, 'SELECT * FROM packages WHERE id=? AND active=1', Number(id) || 0)) || bad(404, 'That package is no longer sold.');
+const bad = (s, m) => { throw new Bad(s, m); };
+
+async function limit(env, key, max, ms, msg) {
+  const now = Date.now();
+  const r = await one(env, `INSERT INTO limits VALUES (?,1,?) ON CONFLICT(key) DO UPDATE SET
+    n=CASE WHEN reset_at<? THEN 1 ELSE n+1 END, reset_at=CASE WHEN reset_at<? THEN ? ELSE reset_at END RETURNING n`, key, now + ms, now, now, now + ms);
+  if (r.n > max) throw new Bad(429, msg);
+}
+
+// ---------- passwords and admin session ----------
+async function hashPass(pass, salt = randomHex(16)) {
+  const key = await crypto.subtle.importKey('raw', enc(pass), 'PBKDF2', false, ['deriveBits']);
+  // shortcut: 10,000 rounds fits the free plan's 10 ms CPU limit, raise to 100,000 on a paid Workers plan
+  return salt + ':' + hex(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: enc(salt), iterations: 10000 }, key, 256));
+}
+async function hmac(env, msg) {
+  if (!env.ADMIN_PASSWORD || env.ADMIN_PASSWORD.length < 10) throw new Bad(500, 'Set ADMIN_PASSWORD on the server (10 characters or more).');
+  const key = await crypto.subtle.importKey('raw', enc(env.ADMIN_PASSWORD), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return hex(await crypto.subtle.sign('HMAC', key, enc(msg)));
+}
+const same = (a, b) => { if (a.length !== b.length) return false; let d = 0; for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i); return d === 0; };
+
+// ---------- accounts ----------
+const ACCT = `SELECT a.*, p.name plan, p.mbps, p.cap_mb, p.hours FROM accounts a JOIN packages p ON p.id=a.package_id`;
+// The newest right on a device wins; an older one resumes when the newer one ends.
+const currentFor = (env, routerId, mac, now) =>
+  one(env, `${ACCT} WHERE a.router_id=? AND a.mac=? AND a.paused=0 AND a.expires_at>? ORDER BY a.activated_at DESC, a.id DESC LIMIT 1`, routerId, mac, now);
+const usedToday = (a, entry, day) => (a.day === day ? a.used : 0) + (entry && entry.id === a.id && entry.day === day ? entry.pend : 0);
+const isCapped = (a, used) => a.cap_mb > 0 && used >= a.cap_mb * 1e6;
+const view = (a, entry, now) => {
+  const used = usedToday(a, entry, dayOf(now));
+  return { plan: a.plan, mbps: a.mbps, cap_mb: a.cap_mb, used_mb: Math.round(used / 1e6), slowed: isCapped(a, used), expires_at: a.expires_at };
+};
+
+// ---------- router sync ----------
+// The router posts who is connected; the answer lists only the changes it must make:
+// Lines it posts: V version, A active session, H waiting device, G session that ended since the last report.
+//   L,mac,ip,3000k  log this device in at this speed      K,mac  kick this device out
+export async function sync(env, router, body, now) {
+  const day = dayOf(now), old = JSON.parse(router.live), live = {}, hosts = new Map(), act = new Map(), gone = [], seen = {}; // seen: devices without a session, 1 = has not paid
+  let info = router.info;
+  for (const line of body.split('\n')) {
+    const f = line.trim().split(',');
+    if (f[0] === 'V') info = f.slice(1).join(' · ').slice(0, 80);
+    else if (!/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(f[1]) || !/^[\d.]+$/.test(f[2])) continue;
+    else if (f[0] === 'H') hosts.set(f[1], f[2]);
+    else if (f[0] === 'G') gone.push([f[1], (Number(f[2]) || 0) + (Number(f[3]) || 0)]);
+    else if (f[0] === 'A') act.set(f[1], { ip: f[2], user: f[3] || '', n: (Number(f[4]) || 0) + (Number(f[5]) || 0) });
+  }
+  const want = new Map((await all(env, `${ACCT} WHERE a.router_id=? AND a.paused=0 AND a.expires_at>? ORDER BY a.activated_at, a.id`, router.id, now)).map(a => [a.mac, a]));
+  const out = [], writes = [];
+  const flush = o => o.pend > 0 && writes.push(q(env, 'UPDATE accounts SET used=CASE WHEN day=? THEN used+? ELSE ? END, day=? WHERE id=?', o.day, o.pend, o.pend, o.day, o.id));
+  const rate = (a, used) => (isCapped(a, used) ? SLOW_KBPS : Math.round(a.mbps * 1000)) + 'k';
+
+  // Without this a device could log itself out just before every report and never be counted.
+  for (const [mac, n] of gone) {
+    const a = want.get(mac), o = old[mac] || (a && (old[mac] = { id: a.id, n: 0, day, pend: 0 }));
+    if (o) { o.pend += n >= o.n ? n - o.n : n; o.n = 0; }
+  }
+  for (const [mac, x] of act) {
+    if (!x.user.startsWith('sb-')) continue; // a login the owner made by hand on the router
+    const a = want.get(mac), o = old[mac];
+    const delta = o && x.n >= o.n ? x.n - o.n : x.n; // counters restart at zero with every new session
+    if (!a) {
+      if (o) { flush({ ...o, pend: o.pend + delta }); delete old[mac]; }
+      out.push(`K,${mac}`); seen[mac] = 1;
+      continue;
+    }
+    const e = { id: a.id, ip: x.ip, n: x.n, day, pend: delta, kbps: Math.round(delta * 8 / Math.max(1000, now - router.seen_at)) };
+    if (o && o.id === a.id && o.day === day) e.pend += o.pend; else if (o) flush(o);
+    delete old[mac];
+    const r = rate(a, usedToday(a, e, day));
+    // The device has a new address and the old one is silent: move the session.
+    const ip = delta === 0 && hosts.get(mac) || x.ip;
+    if (x.user !== 'sb-' + r || ip !== x.ip) out.push(`L,${mac},${ip},${r}`);
+    if (e.pend >= FLUSH) { flush(e); e.pend = 0; }
+    live[mac] = e;
+  }
+  for (const [mac, ip] of hosts) {
+    if (act.has(mac)) continue;
+    const a = want.get(mac);
+    if (a) out.push(`L,${mac},${ip},${rate(a, usedToday(a, old[mac], day))}`); 
+    seen[mac] = a ? 0 : 1;
+  }
+  for (const o of Object.values(old)) flush(o); // sessions that ended since the last report
+  writes.push(q(env, 'UPDATE routers SET live=?, info=?, hosts=?, seen_at=? WHERE id=?', JSON.stringify(live), info, JSON.stringify(seen), now, router.id));
+  await env.DB.batch(writes);
+  return out.map(l => l + '\n').join('');
+}
+
+// ---------- M-Pesa ----------
+const settings = async env => Object.fromEntries((await all(env, 'SELECT * FROM settings')).map(r => [r.key, JSON.parse(r.value)]));
+const mpesaUrl = (env, m) => env.MPESA_BASE || (m.mode === 'live' ? 'https://api.safaricom.co.ke' : 'https://sandbox.safaricom.co.ke');
+
+async function mpesaToken(env, m) {
+  const r = await fetch(mpesaUrl(env, m) + '/oauth/v1/generate?grant_type=client_credentials', { headers: { authorization: 'Basic ' + btoa(`${m.key}:${m.secret}`) }, signal: AbortSignal.timeout(20000) });
+  const t = r.ok && (await r.json().catch(() => ({}))).access_token;
+  return t || bad(502, 'M-Pesa refused the consumer key or secret.');
+}
+async function mpesaCall(env, m, path, extra) {
+  const stamp = new Date(Date.now() + EAT).toISOString().replace(/\D/g, '').slice(0, 14);
+  const r = await fetch(mpesaUrl(env, m) + path, {
+    method: 'POST', signal: AbortSignal.timeout(20000),
+    headers: { authorization: 'Bearer ' + await mpesaToken(env, m), 'content-type': 'application/json' },
+    body: JSON.stringify({ BusinessShortCode: m.shortcode, Password: btoa(m.shortcode + m.passkey + stamp), Timestamp: stamp, ...extra })
+  });
+  return r.json().catch(() => ({ errorMessage: 'M-Pesa sent an unreadable answer (' + r.status + ')' }));
+}
+
+async function pay(env, origin, b) {
+  const router = await routerOf(env, b.router), mac = presentOf(router, b.mac), phone = phoneOf(b.phone), pkg = await packageOf(env, b.package);
+  const { mpesa: m, business } = await settings(env);
+  if (!m?.key || !m.secret || !m.passkey || !m.shortcode) throw new Bad(503, 'M-Pesa payments are not set up yet. Use a voucher or ask the owner.');
+  await limit(env, 'stk:' + phone, 2, 6e4, 'A request was just sent to this phone. Wait one minute, then try again.');
+  await limit(env, 'stk-day:' + phone, 10, DAY, 'Too many requests to this phone today. Use a voucher or ask the owner.');
+  await limit(env, 'stk-mac:' + mac, 3, 6e4, 'Wait one minute, then try again.');
+  await limit(env, 'stk-router:' + router.id, 30, 6e4, 'Many people are paying right now. Try again in one minute.');
+  const token = randomHex(16), hook = randomHex(24);
+  await run(env, 'INSERT INTO payments (token,hook,router_id,mac,phone,package_id,amount,created_at) VALUES (?,?,?,?,?,?,?,?)', token, hook, router.id, mac, phone, pkg.id, pkg.price, Date.now());
+  let r;
+  try {
+    r = await mpesaCall(env, m, '/mpesa/stkpush/v1/processrequest', {
+      TransactionType: m.type === 'till' ? 'CustomerBuyGoodsOnline' : 'CustomerPayBillOnline',
+      Amount: pkg.price, PartyA: phone, PartyB: m.type === 'till' ? m.till : m.shortcode, PhoneNumber: phone,
+      CallBackURL: `${origin}/cb/${hook}`, AccountReference: (m.account || business || 'WiFi').slice(0, 12), TransactionDesc: 'WiFi package'
+    });
+  } catch (e) {
+    if (e instanceof Bad) { await fail(env, hook, e.message); throw new Bad(502, 'M-Pesa is not accepting this shop\'s details. Tell the owner.'); }
+    return { payment: token }; // no answer in time: the prompt may still reach the phone, so keep waiting for the callback
+  }
+  if (String(r.ResponseCode) !== '0') {
+    await fail(env, hook, r.errorMessage || r.ResponseDescription || 'Rejected');
+    throw new Bad(502, 'M-Pesa could not send the request to this phone. Check the number and try again.');
+  }
+  await run(env, 'UPDATE payments SET checkout_id=? WHERE hook=?', r.CheckoutRequestID, hook);
+  return { payment: token };
+}
+
+const REASONS = { 1: 'Not enough money in M-Pesa.', 1032: 'You cancelled the request.', 1037: 'The phone did not answer. Check that it is on, then try again.', 2001: 'Wrong M-Pesa PIN.' };
+const fail = (env, hook, why) => run(env, "UPDATE payments SET status='failed', error=? WHERE hook=? AND status='pending'", String(why).slice(0, 200), hook);
+
+// Runs as one transaction and gives access only once, however many times M-Pesa reports the same payment.
+async function settle(env, p, receipt, now) {
+  const unpaid = "EXISTS (SELECT 1 FROM payments WHERE id=? AND status<>'paid')";
+  const pkg = await one(env, 'SELECT * FROM packages WHERE id=?', p.package_id), ms = pkg.hours * 36e5;
+  const cur = await currentFor(env, p.router_id, p.mac, now);
+  // Time is added only to an M-Pesa package: a voucher or username can be used by someone else later.
+  const extend = cur?.kind === 'mpesa' && cur.package_id === p.package_id, code = voucherCode();
+  await env.DB.batch([
+    extend
+      ? q(env, `UPDATE accounts SET expires_at=expires_at+?, used=0, day=? WHERE id=? AND ${unpaid}`, ms, dayOf(now), cur.id, p.id)
+      : q(env, `INSERT INTO accounts (kind,username,phone,package_id,router_id,mac,created_at,activated_at,expires_at) SELECT 'mpesa',?,?,?,?,?,?,?,? WHERE ${unpaid}`, code, p.phone, p.package_id, p.router_id, p.mac, now, now, now + ms, p.id),
+    q(env, "UPDATE payments SET status='paid', error=NULL, paid_at=COALESCE(paid_at,?), receipt=COALESCE(?,receipt), account_id=COALESCE(account_id,?,(SELECT id FROM accounts WHERE username=?)) WHERE id=?", now, receipt, extend ? cur.id : null, code, p.id)
+  ]);
+}
+
+async function callback(env, hook, b) {
+  const p = await one(env, 'SELECT * FROM payments WHERE hook=?', hook), c = b?.Body?.stkCallback;
+  if (!p || !c || (p.checkout_id && c.CheckoutRequestID !== p.checkout_id)) throw new Bad(404, 'Unknown payment');
+  if (String(c.ResultCode) === '0') {
+    const item = n => c.CallbackMetadata?.Item?.find(i => i.Name === n)?.Value;
+    if (Number(item('Amount')) < p.amount) await fail(env, hook, `Paid KES ${item('Amount')}, expected ${p.amount}`);
+    else await settle(env, p, item('MpesaReceiptNumber') ?? null, Date.now());
+  } else await fail(env, hook, REASONS[c.ResultCode] || c.ResultDesc);
+  return { ResultCode: 0, ResultDesc: 'Accepted' };
+}
+
+// Asks M-Pesa directly, for when a callback never arrives.
+async function verify(env, p, m) {
+  const now = Date.now();
+  const mine = await run(env, "UPDATE payments SET checked_at=? WHERE id=? AND status='pending' AND checked_at<?", now, p.id, now - 1e4);
+  if (!mine.meta.changes || !p.checkout_id) return;
+  const r = await mpesaCall(env, m, '/mpesa/stkpushquery/v1/query', { CheckoutRequestID: p.checkout_id });
+  const code = r.ResultCode == null ? '' : String(r.ResultCode);
+  if (code === '0') await settle(env, p, null, now);
+  else if (code && code !== '4999') await fail(env, p.hook, REASONS[code] || r.ResultDesc); // 4999 and errorCode answers mean: customer has not finished
+}
+async function checkPending(env) {
+  const now = Date.now(), { mpesa } = await settings(env);
+  for (const p of mpesa ? await all(env, "SELECT * FROM payments WHERE status='pending' AND created_at<? ORDER BY checked_at LIMIT 15", now - 6e4) : []) {
+    await verify(env, p, mpesa).catch(e => console.error('verify', p.id, e.message));
+    if (p.created_at < now - 9e5) await fail(env, p.hook, 'No answer from M-Pesa');
+  }
+  await run(env, 'DELETE FROM limits WHERE reset_at<?', now);
+}
+
+// ---------- customer page ----------
+async function portal(env, req, url, path) {
+  const now = Date.now();
+  if (path === 'info') {
+    const router = await routerOf(env, url.searchParams.get('router')), mac = macOf(url.searchParams.get('mac'));
+    const s = await settings(env), a = await currentFor(env, router.id, mac, now);
+    const blocked = !a && !!await one(env, 'SELECT 1 FROM accounts WHERE router_id=? AND mac=? AND paused=1 AND expires_at>? LIMIT 1', router.id, mac, now);
+    return {
+      business: s.business || 'WiFi', support: s.support || '', mpesa: !!s.mpesa?.key, now, blocked,
+      packages: await all(env, 'SELECT id,name,mbps,price,hours,cap_mb FROM packages WHERE active=1 ORDER BY mbps, price'),
+      me: a && view(a, JSON.parse(router.live)[mac], now)
+    };
+  }
+  if (path === 'pay' && req.method === 'GET') {
+    const find = () => one(env, 'SELECT * FROM payments WHERE token=?', url.searchParams.get('id') || '');
+    let p = await find() || bad(404, 'Unknown payment');
+    if (p.status === 'pending' && p.created_at < now - 15e3) {
+      await verify(env, p, (await settings(env)).mpesa).catch(e => console.error('verify', p.id, e.message));
+      p = await find();
+    }
+    return { status: p.status, error: p.error };
+  }
+  if (req.method !== 'POST') throw new Bad(404, 'Not found');
+  const b = await req.json().catch(() => ({}));
+  if (path === 'pay') return pay(env, url.origin, b);
+  if (path === 'login') {
+    const router = await routerOf(env, b.router), mac = presentOf(router, b.mac), tries = `login:${router.id}:${mac}`;
+    await limit(env, tries, 10, 3e5, 'Too many wrong tries. Wait five minutes.');
+    await limit(env, 'login-ip:' + ipOf(req), 300, 3e5, 'Too many tries from this network. Wait five minutes.');
+    const code = String(b.voucher || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const a = b.voucher ? await one(env, `${ACCT} WHERE a.kind<>'login' AND (a.username=? OR a.id=(SELECT account_id FROM payments WHERE receipt=?)) LIMIT 1`, code, code)
+      : await one(env, `${ACCT} WHERE a.username=? AND a.kind='login'`, String(b.username || '').trim().toLowerCase());
+    if (!a || (!b.voucher && !same(a.pass, await hashPass(String(b.password || ''), a.pass.split(':')[0]))))
+      throw new Bad(403, b.voucher ? 'That code is not valid.' : 'Wrong username or password.');
+    if (a.paused) throw new Bad(403, 'This account was disconnected. Contact the owner.');
+    if (a.expires_at && a.expires_at <= now) throw new Bad(403, b.voucher ? 'This code has expired.' : 'This account has expired. Contact the owner to renew.');
+    // One device at a time: signing in on a new device moves the account there.
+    await run(env, 'UPDATE accounts SET router_id=?, mac=?, activated_at=?, expires_at=COALESCE(expires_at,?) WHERE id=?', router.id, mac, now, now + a.hours * 36e5, a.id);
+    await run(env, 'DELETE FROM limits WHERE key=?', tries); // only wrong tries count
+    return { ok: true };
+  }
+  throw new Bad(404, 'Not found');
+}
+
+// ---------- admin ----------
+const CODE = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // no 0/O, 1/I/L
+const voucherCode = () => { let s = ''; while (s.length < 8) { const b = crypto.getRandomValues(new Uint8Array(1))[0]; if (b < 248) s += CODE[b % 31]; } return s; };
+const ipOf = req => req.headers.get('cf-connecting-ip') || '';
+const SECRETS = ['key', 'secret', 'passkey'];
+
+async function admin(env, req, url, [what, id]) {
+  const now = Date.now(), get = req.method === 'GET', b = req.method === 'POST' ? await req.json().catch(() => ({})) : {};
+  if (what === 'login') {
+    const tries = 'admin:' + ipOf(req);
+    await limit(env, tries, 20, 6e5, 'Too many wrong tries from this network. Wait ten minutes, or sign in over mobile data.');
+    if (!same(await hmac(env, 'pw'), await hmac({ ADMIN_PASSWORD: String(b.password || '').padEnd(10) }, 'pw'))) throw new Bad(403, 'Wrong password.');
+    await run(env, 'DELETE FROM limits WHERE key=?', tries);
+    const exp = String(now + 7 * DAY);
+    return { token: exp + '.' + await hmac(env, 'session:' + exp) };
+  }
+  const [exp, sig] = (req.headers.get('authorization') || '').replace('Bearer ', '').split('.');
+  if (!sig || Number(exp) < now || !same(sig, await hmac(env, 'session:' + exp))) throw new Bad(401, 'Sign in again.');
+
+  if (what === 'online' && get) {
+    const routers = await all(env, 'SELECT * FROM routers'), today = dayOf(now) * DAY - EAT;
+    const byId = new Map(routers.map(r => [r.id, { ...r, live: JSON.parse(r.live) }]));
+    const rows = (await all(env, `${ACCT} WHERE a.router_id IS NOT NULL AND a.expires_at>? ORDER BY a.activated_at DESC LIMIT 1000`, now)).map(a => {
+      const r = byId.get(a.router_id), e = r?.live[a.mac], on = !a.paused && e?.id === a.id && r.seen_at > now - 6e4;
+      return { id: a.id, who: a.kind === 'mpesa' ? a.phone : a.username, code: a.kind === 'mpesa' ? a.username : '', kind: a.kind, mac: a.mac, ip: on ? e.ip : '', router: r?.name || '', kbps: on ? e.kbps : 0, paused: !!a.paused, online: on, ...view(a, e, now) };
+    });
+    const paid = await one(env, 'SELECT COALESCE(SUM(amount),0) s, COUNT(*) n FROM payments WHERE paid_at>=?', today);
+    return { rows, revenue: paid.s, sales: paid.n, waiting: routers.reduce((n, r) => n + (r.seen_at > now - 6e4 ? Object.values(JSON.parse(r.hosts)).filter(Boolean).length : 0), 0), routers: routers.length, routersUp: routers.filter(r => r.seen_at > now - 6e4).length, now };
+  }
+
+  if (what === 'accounts') {
+    if (get) return all(env, `SELECT a.id,a.kind,a.username,a.mac,a.created_at,a.activated_at,a.expires_at,a.paused,p.name plan,p.mbps FROM accounts a JOIN packages p ON p.id=a.package_id WHERE a.kind=? ORDER BY a.id DESC LIMIT 500`, url.searchParams.get('kind') || 'login');
+    if (req.method === 'POST' && !id) {
+      const user = strOf(b.username, 32, 'Username').toLowerCase(), pkg = await packageOf(env, b.package_id);
+      if (!/^[a-z0-9._-]+$/.test(user)) throw new Bad(400, 'Use only letters, numbers, dot, dash and underscore in the username.');
+      if (String(b.password || '').length < 4) throw new Bad(400, 'The password needs 4 characters or more.');
+      if (await one(env, 'SELECT 1 FROM accounts WHERE username=?', user)) throw new Bad(409, 'That username is taken.');
+      await run(env, "INSERT INTO accounts (kind,username,pass,package_id,created_at) VALUES ('login',?,?,?,?)", user, await hashPass(String(b.password)), pkg.id, now);
+      return { ok: true };
+    }
+    const a = await one(env, `${ACCT} WHERE a.id=?`, Number(id) || 0) || bad(404, 'Account not found.');
+    if (req.method === 'DELETE') await run(env, 'DELETE FROM accounts WHERE id=?', a.id);
+    // Disconnect covers every package on that device, or an older one would let it straight back in.
+    else if (b.action === 'disconnect' || b.action === 'reconnect') await run(env, 'UPDATE accounts SET paused=? WHERE id=? OR (router_id=? AND mac=? AND expires_at>?)', b.action === 'disconnect' ? 1 : 0, a.id, a.router_id, a.mac, now);
+    else if (b.action === 'renew') await run(env, 'UPDATE accounts SET expires_at=CASE WHEN expires_at IS NULL THEN NULL ELSE MAX(expires_at,?)+? END, used=0, paused=0 WHERE id=?', now, a.hours * 36e5, a.id);
+    else if (b.action === 'password') {
+      if (String(b.password || '').length < 4) throw new Bad(400, 'The password needs 4 characters or more.');
+      await run(env, 'UPDATE accounts SET pass=? WHERE id=?', await hashPass(String(b.password)), a.id);
+    } else throw new Bad(400, 'Unknown action');
+    return { ok: true };
+  }
+
+  if (what === 'vouchers' && req.method === 'POST') {
+    const pkg = await packageOf(env, b.package_id), codes = Array.from({ length: intOf(b.count, 1, 200, 'Number of vouchers') }, voucherCode);
+    await env.DB.batch(codes.map(c => q(env, "INSERT INTO accounts (kind,username,package_id,created_at) VALUES ('voucher',?,?,?)", c, pkg.id, now)));
+    return { codes, plan: pkg };
+  }
+
+  if (what === 'packages') {
+    if (get) return all(env, 'SELECT * FROM packages WHERE active=1 ORDER BY mbps, price');
+    // Hidden, not deleted: customers who already bought it keep it.
+    if (req.method === 'DELETE') { await run(env, 'UPDATE packages SET active=0 WHERE id=?', Number(id)); return { ok: true }; }
+    const mbps = Number(b.mbps);
+    if (!(mbps >= 0.1 && mbps <= 1000)) throw new Bad(400, 'Speed must be from 0.1 to 1000 Mb/s.');
+    const v = [strOf(b.name, 24, 'Name'), mbps, intOf(b.price, 1, 250000, 'Price'), intOf(b.hours, 1, 8784, 'Hours'), intOf(b.cap_mb, 0, 1e7, 'Daily cap')];
+    if (id) await run(env, 'UPDATE packages SET name=?,mbps=?,price=?,hours=?,cap_mb=? WHERE id=?', ...v, Number(id));
+    else await run(env, 'INSERT INTO packages (name,mbps,price,hours,cap_mb) VALUES (?,?,?,?,?)', ...v);
+    return { ok: true };
+  }
+
+  if (what === 'payments') {
+    if (get) return all(env, 'SELECT y.id,y.phone,y.mac,y.amount,y.status,y.receipt,y.error,y.created_at,y.paid_at,p.name plan FROM payments y JOIN packages p ON p.id=y.package_id ORDER BY y.id DESC LIMIT 300');
+    // For money that arrived while M-Pesa never confirmed it: the owner checks their M-Pesa statement first.
+    const p = await one(env, 'SELECT * FROM payments WHERE id=?', Number(id) || 0) || bad(404, 'Payment not found.');
+    await settle(env, p, 'Confirmed by you', now); // spaces: can never be typed in as a code
+    return { ok: true };
+  }
+
+  if (what === 'routers') {
+    if (get) return (await all(env, 'SELECT id,name,token,iface,admin_mac,info,seen_at FROM routers ORDER BY id')).map(({ token, ...r }) => ({ ...r, online: r.seen_at > now - 6e4, install: `${url.origin}/r/${token}/install.rsc`, remove: `${url.origin}/r/${token}/uninstall.rsc` }));
+    if (req.method === 'DELETE') {
+      const { n } = await one(env, 'SELECT COUNT(*) n FROM accounts WHERE router_id=? AND expires_at>?', Number(id), now);
+      if (n) throw new Bad(409, `${n} ${n === 1 ? 'customer still has' : 'customers still have'} time left on this router. Replacing the hardware? Keep this entry and run its install command on the new MikroTik.`);
+      await env.DB.batch([q(env, 'UPDATE accounts SET router_id=NULL, mac=NULL WHERE router_id=?', Number(id)), q(env, 'DELETE FROM routers WHERE id=?', Number(id))]);
+      return { ok: true };
+    }
+    // Both end up inside a script the router runs, so only plain characters are allowed.
+    const name = strOf(b.name, 40, 'Name'), iface = strOf(b.iface, 40, 'Interface');
+    if (![name, iface].every(s => /^[\w .+-]+$/.test(s))) throw new Bad(400, 'Use only letters, numbers, spaces, dots and dashes.');
+    if (iface === 'bridge' && !b.admin_mac) throw new Bad(400, 'Enter your computer\'s MAC address. "bridge" is usually your own network too, and you would be locked out.');
+    const mac = b.admin_mac ? macOf(String(b.admin_mac).trim().replace(/-/g, ':')) : '';
+    if (id) await run(env, 'UPDATE routers SET name=?, iface=?, admin_mac=? WHERE id=?', name, iface, mac, Number(id));
+    else await run(env, 'INSERT INTO routers (name,iface,admin_mac,token) VALUES (?,?,?,?)', name, iface, mac, randomHex(20));
+    return { ok: true };
+  }
+
+  if (what === 'settings') {
+    const s = await settings(env), m = s.mpesa || {};
+    if (get) return { business: s.business || '', support: s.support || '', mpesa: { ...m, ...Object.fromEntries(SECRETS.map(k => [k, ''])), saved: SECRETS.filter(k => m[k]) } };
+    const n = b.mpesa || {}, clean = k => String(n[k] ?? '').trim();
+    const next = { mode: n.mode === 'live' ? 'live' : 'sandbox', type: n.type === 'till' ? 'till' : 'paybill', shortcode: clean('shortcode'), till: clean('till'), account: clean('account') };
+    for (const k of SECRETS) next[k] = clean(k) || m[k] || ''; // an empty box keeps the saved value
+    if (![next.shortcode, next.till].every(v => /^\d{0,10}$/.test(v))) throw new Bad(400, 'Business and till numbers contain digits only.');
+    if (next.type === 'till' && next.shortcode && !next.till) throw new Bad(400, 'Enter the till number too.');
+    const put = (k, v) => q(env, 'INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', k, JSON.stringify(v));
+    await env.DB.batch([put('business', String(b.business || '').trim().slice(0, 40)), put('support', String(b.support || '').trim().slice(0, 20)), put('mpesa', next)]);
+    if (!next.key || !next.secret) return { ok: true, mpesa: 'M-Pesa keys are still missing.' };
+    return { ok: true, mpesa: await mpesaToken(env, next).then(() => 'M-Pesa accepted the keys.', e => 'Saved, but: ' + e.message) };
+  }
+  throw new Bad(404, 'Not found');
+}
+
+// ---------- files for the router ----------
+async function routerFiles(env, req, url, [token, file]) {
+  const router = await one(env, 'SELECT * FROM routers WHERE token=?', token || '') || bad(404, 'Unknown router');
+  if (file === 'sync' && req.method === 'POST') return text(await sync(env, router, await req.text(), Date.now()));
+  if (file === 'install.rsc') return text(installScript(router, url.origin, randomHex(12)));
+  if (file === 'uninstall.rsc') return text(uninstallScript(router));
+  if (REDIRECT_PAGES[file]) return text(REDIRECT_PAGES[file], 'text/html');
+  if (file === 'login.html' || file === 'status.html') {
+    const r = await fetch(env.SITE.replace(/\/$/, '') + '/portal/login.html');
+    if (!r.ok) throw new Bad(502, 'Customer page not found on GitHub Pages. Check SITE in wrangler.toml.');
+    return text((await r.text()).replaceAll('__API__', url.origin).replaceAll('__ROUTER__', router.id), 'text/html');
+  }
+  throw new Bad(404, 'Not found');
+}
+
+export default {
+  async fetch(req, env) {
+    if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
+    const url = new URL(req.url), [, area, ...rest] = url.pathname.split('/');
+    try {
+      if (area === 'p') return json(await portal(env, req, url, rest[0]));
+      if (area === 'a') return json(await admin(env, req, url, rest));
+      if (area === 'r') return await routerFiles(env, req, url, rest);
+      if (area === 'cb' && req.method === 'POST') return json(await callback(env, rest[0], await req.json().catch(() => null)));
+      return json({ error: 'Not found' }, 404);
+    } catch (e) {
+      if (e instanceof Bad) return json({ error: e.message, retry: e.retry }, e.status);
+      console.error(e);
+      return json({ error: 'Something went wrong. Try again.' }, 500);
+    }
+  },
+  scheduled: (_, env, ctx) => ctx.waitUntil(checkPending(env))
+};
