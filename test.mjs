@@ -256,3 +256,64 @@ test('the installer downloads everything before it changes anything, and lets th
   assert.ok(at('type=bypassed') < at('/ip hotspot add'));
   assert.equal((await call('/a/routers', { name: 'x', iface: 'bridge' })).status, 400); // default LAN without the owner's own device
 });
+
+// ---------- PPPoE ----------
+const newPpp = (username = '0712345678', package_id = 1) => call('/a/accounts', { kind: 'pppoe', username, password: 'shop1', package_id, router_id: router.id });
+const pppRow = async () => (await call('/a/accounts?kind=pppoe')).body[0];
+const stored = u => { const [, name, pass, rate, rev] = u.split(','); return { name: name.slice(1), pass: pass.slice(1), line: `S,${name.slice(1)},${rate}-${rev}`, rate }; };
+
+test('PPPoE: login is stored on the router once, time starts at the first connection', async () => {
+  assert.equal((await newPpp()).status, 200);
+  const [u] = await sync(), s = stored(u);
+  assert.deepEqual([s.name, s.pass, s.rate], ['0712345678', 'shop1', '3000k']);
+  assert.deepEqual(await sync(s.line), []); assert.equal((await pppRow()).expires_at, null);
+  assert.deepEqual(await sync(s.line, 'P,0712345678,10.5.60.10,0,0'), []);
+  assert.equal((await pppRow()).expires_at, clock + 24 * 36e5);
+  const d = (await call('/a/online')).body.rows[0];
+  assert.deepEqual([d.kind, d.online, d.ip], ['pppoe', true, '10.5.60.10']);
+  assert.ok(!JSON.stringify([await pppRow(), d]).includes('shop1'));
+});
+
+test('PPPoE: cap slows, midnight restores, expiry and renewal work', async () => {
+  await newPpp(); let s = stored((await sync())[0]);
+  await sync(s.line, 'P,0712345678,10.5.60.10,0,1000');
+  const slow = stored((await sync(s.line, 'P,0712345678,10.5.60.10,0,5000001000'))[0]);
+  assert.equal(slow.rate, '200k');
+  assert.deepEqual(await sync(slow.line), []); // redialling does not reset the cap
+  clock = (dayOf(clock) + 1) * 864e5 - 3 * 36e5;
+  assert.equal(stored((await sync(slow.line, 'P,0712345678,10.5.60.10,0,10'))[0]).rate, '3000k');
+  clock += 25 * 36e5;
+  assert.deepEqual(await sync(s.line, 'P,0712345678,10.5.60.10,0,20'), ['X,=0712345678']);
+  assert.deepEqual(await sync(), []);
+  await call('/a/accounts/' + (await pppRow()).id, { action: 'renew' });
+  assert.equal(stored((await sync())[0]).rate, '3000k');
+});
+
+test('PPPoE: disconnect, reconnect, new password and delete reach the router', async () => {
+  await newPpp(); const s = stored((await sync())[0]), { id } = await pppRow(), on = [s.line, 'P,0712345678,10.5.60.10,0,0'];
+  await sync(...on);
+  await call('/a/accounts/' + id, { action: 'disconnect' });
+  assert.deepEqual(await sync(...on), ['X,=0712345678']);
+  assert.deepEqual(await sync('P,0712345678,10.5.60.10,0,0'), ['X,=0712345678']); // login gone, session still up
+  await call('/a/accounts/' + id, { action: 'reconnect' });
+  assert.equal(stored((await sync())[0]).line, s.line);
+  assert.equal((await call('/a/accounts/' + id, { action: 'password', password: 'a,b"c$d' })).status, 400);
+  await call('/a/accounts/' + id, { action: 'password', password: '0099' });
+  assert.equal(stored((await sync(...on))[0]).pass, '0099');
+  assert.equal((await call('/a/routers/' + router.id, null, { method: 'DELETE' })).status, 409);
+  await call('/a/accounts/' + id, null, { method: 'DELETE' });
+  assert.deepEqual(await sync(...on), ['X,=0712345678']);
+});
+
+test('PPPoE: a username is not a voucher, and hand-made logins are left alone', async () => {
+  await newPpp(); await sync(`H,${MAC},10.5.50.10`);
+  assert.equal((await login(MAC, { voucher: '0712345678' })).status, 403);
+  assert.equal((await login(MAC, { username: '0712345678', password: 'shop1' })).status, 403);
+  await call('/a/accounts/' + (await pppRow()).id, null, { method: 'DELETE' });
+  assert.deepEqual(await sync('P,owner,10.9.9.9,5,5'), []);
+});
+
+test('PPPoE: the router check does not read every old account', () => {
+  const plan = env.DB.raw.prepare("EXPLAIN QUERY PLAN SELECT * FROM accounts a WHERE a.router_id=1 AND a.kind='pppoe'").all();
+  assert.match(JSON.stringify(plan), /accounts_pppoe/);
+});

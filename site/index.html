@@ -83,7 +83,7 @@ ol{padding-left:20px}li{margin-bottom:10px}
 <body>
 <div id="gate" hidden><form><h1>SpotBill</h1><label>Admin password<input type="password" name="password" autocomplete="current-password" required></label><p class="err" role="alert"></p><button class="btn main">Sign in</button></form></div>
 <div id="app" hidden>
-  <nav aria-label="Main"><b>SpotBill</b><a href="#devices">Devices</a><a href="#users">Users</a><a href="#vouchers">Vouchers</a><a href="#packages">Packages</a><a href="#payments">Payments</a><a href="#mikrotik">MikroTik</a><a href="#settings">Settings</a><button id="out">Sign out</button></nav>
+  <nav aria-label="Main"><b>SpotBill</b><a href="#devices">Devices</a><a href="#users">Users</a><a href="#pppoe">PPPoE</a><a href="#vouchers">Vouchers</a><a href="#packages">Packages</a><a href="#payments">Payments</a><a href="#mikrotik">MikroTik</a><a href="#settings">Settings</a><button id="out">Sign out</button></nav>
   <main id="main"></main>
 </div>
 <dialog id="dlg"></dialog>
@@ -126,19 +126,21 @@ function ask(title, html, label, fn, danger) {
 }
 const pkgSelect = ps => `<label>Package<select name="package_id">${ps.map(p => `<option value="${p.id}">${esc(p.name)}, ${p.mbps} Mb/s, ${span(p.hours)}</option>`).join('')}</select></label>`;
 
+const state = r => r.paused ? '<span class="tag off">Disconnected</span>' : !r.online ? '<span class="tag">Away</span>' : r.slowed ? '<span class="tag slow">Slowed to 200 Kb/s</span>' : '<span class="tag on">Online</span>';
+const cut = r => r.paused ? `<button class="btn" data-do="reconnect" data-id="${r.id}">Reconnect</button>` : `<button class="btn danger" data-do="disconnect" data-id="${r.id}">Disconnect</button>`;
+
 const pages = {
   async devices() {
     const d = await api('online'), on = d.rows.filter(r => r.online).length;
-    const state = r => r.paused ? '<span class="tag off">Disconnected</span>' : !r.online ? '<span class="tag">Away</span>' : r.slowed ? '<span class="tag slow">Slowed to 200 Kb/s</span>' : '<span class="tag on">Online</span>';
-    const kind = { mpesa: 'M-Pesa', voucher: 'Voucher', login: 'User' };
+    const kind = { mpesa: 'M-Pesa', voucher: 'Voucher', login: 'User', pppoe: 'PPPoE' };
     return head('Devices') + `<div class="stats"><div><strong>${on}</strong><span>online now</span></div><div><strong>${d.waiting}</strong><span>connected, not paid</span></div><div><strong>KES ${d.revenue.toLocaleString()}</strong><span>${d.sales} ${d.sales === 1 ? 'payment' : 'payments'} today</span></div><div><strong>${d.routersUp} of ${d.routers}</strong><span>MikroTik online</span></div></div>`
       + table('1.5fr 1.2fr .9fr 1.4fr .9fr 130px', ['Device', 'Status', 'Package', 'Used today', 'Time', ''], d.rows.map(r => `<div class="row">
-        <div><strong>${esc(r.kind === 'voucher' ? code(r.who) : r.who)}</strong><small>${kind[r.kind]} · ${esc(r.ip || r.mac)}${r.code ? '<br>Move code ' + code(r.code) : ''}</small></div>
+        <div><strong>${esc(r.kind === 'voucher' ? code(r.who) : r.who)}</strong><small>${[kind[r.kind], esc(r.ip || r.mac)].filter(Boolean).join(' · ')}${r.code ? '<br>Move code ' + code(r.code) : ''}</small></div>
         <div>${state(r)}${r.online ? `<small class="num">${(r.kbps / 1000).toFixed(1)} Mb/s now</small>` : ''}</div>
         <div>${esc(r.plan)}<small>${r.mbps} Mb/s</small></div>
         <div class="num">${r.cap_mb ? `<div class="bar ${r.slowed ? 'slow' : ''}"><i style="width:${Math.min(100, r.used_mb / r.cap_mb * 100)}%"></i></div><small>${data(r.used_mb)} of ${data(r.cap_mb)}</small>` : data(r.used_mb) + '<small>no daily limit</small>'}</div>
         <div title="${esc(when(r.expires_at))}">${left(r.expires_at)}</div>
-        <div class="end">${r.paused ? `<button class="btn" data-do="reconnect" data-id="${r.id}">Reconnect</button>` : `<button class="btn danger" data-do="disconnect" data-id="${r.id}">Disconnect</button>`}</div></div>`),
+        <div class="end">${cut(r)}</div></div>`),
         d.routers ? empty('No devices yet', 'Devices appear here after someone pays, uses a voucher or signs in.') : empty('Add your MikroTik first', '<a href="#mikrotik">Open the MikroTik page</a> to connect it.'));
   },
   async users() {
@@ -146,6 +148,16 @@ const pages = {
     acts.add = () => ask('New user', `<label>Username<input name="username" required maxlength="32" autocapitalize="none" autocomplete="off"></label><label>Password<input name="password" required minlength="4" autocomplete="off"></label>${pkgSelect(ps)}`, 'Create user', async f => { await api('accounts', f); toast('User created. Time starts at the first sign-in.'); });
     return head('Users', '<button class="btn main" data-do="add">New user</button>') + table('1.3fr 1fr 1.3fr auto', ['Username', 'Package', 'Time', ''], rows.map(r => `<div class="row"><strong>${esc(r.username)}</strong><div>${esc(r.plan)}<small>${r.mbps} Mb/s</small></div><div>${life(r)}</div>
       <div class="end">${r.expires_at ? `<button class="btn" data-do="renew" data-id="${r.id}">Renew</button>` : ''}<button class="btn" data-do="password" data-id="${r.id}">New password</button><button class="btn danger" data-do="del" data-id="${r.id}">Delete</button></div></div>`), empty('No users yet', 'Create a username and password for people who pay you directly.'));
+  },
+  async pppoe() {
+    const [rows, ps, rs, d] = await Promise.all([api('accounts?kind=pppoe'), api('packages'), api('routers'), api('online')]), live = new Map(d.rows.map(r => [r.id, r]));
+    acts.add = () => ask('New PPPoE customer', `<label>Username<input name="username" required maxlength="32" autocapitalize="none" autocomplete="off"></label><label>Password<small>Letters, numbers, dots, dashes and underscores.</small><input name="password" required minlength="4" maxlength="32" pattern="[A-Za-z0-9._\\-]+" autocapitalize="none" autocomplete="off"></label>${pkgSelect(ps)}<label>MikroTik<select name="router_id">${rs.map(r => `<option value="${r.id}">${esc(r.name)}</option>`).join('')}</select></label>`, 'Create customer', async f => { await api('accounts', { ...f, kind: 'pppoe' }); toast('Created. It works within about 10 seconds. Time starts at the first connection.'); });
+    return head('PPPoE', rs.length ? '<button class="btn main" data-do="add">New PPPoE customer</button>' : '') + '<p class="soft" style="margin:-8px 0 16px;max-width:70ch">For customers with their own router. On that router set the internet type to PPPoE and enter the username, in small letters, and the password.</p>'
+      + table('1.3fr .8fr 1fr 1.2fr auto', ['Username', 'Package', 'Status', 'Used today', ''], rows.map(r => { const o = live.get(r.id); return `<div class="row">
+        <div><strong>${esc(r.username)}</strong><small>${esc(o?.ip || '')}</small></div><div>${esc(r.plan)}<small>${r.mbps} Mb/s</small></div>
+        <div>${o ? `${state(o)}<small>${left(o.expires_at)}</small>` : life(r)}</div><div class="num">${o ? data(o.used_mb) + (o.cap_mb ? ' of ' + data(o.cap_mb) : '') : '–'}</div>
+        <div class="end">${r.expires_at ? `<button class="btn" data-do="renew" data-id="${r.id}">Renew</button>` : ''}${o ? cut(o) : ''}<button class="btn" data-do="password" data-id="${r.id}">New password</button><button class="btn danger" data-do="del" data-id="${r.id}">Delete</button></div></div>`; }),
+        rs.length ? empty('No PPPoE customers yet', 'Create a username and password for each home or shop that connects its own router.') : empty('Add your MikroTik first', '<a href="#mikrotik">Open the MikroTik page</a> to connect it.'));
   },
   async vouchers() {
     const [rows, ps] = await Promise.all([api('accounts?kind=voucher'), api('packages')]);

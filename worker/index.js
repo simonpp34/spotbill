@@ -51,6 +51,14 @@ async function hashPass(pass, salt = randomHex(16)) {
   // shortcut: 10,000 rounds fits the free plan's 10 ms CPU limit, raise to 100,000 on a paid Workers plan
   return salt + ':' + hex(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: enc(salt), iterations: 10000 }, key, 256));
 }
+// A router can only check a PPPoE login if it knows the real password, so that one is kept readable: revision:password.
+async function passFor(kind, v) {
+  const p = String(v || '');
+  if (p.length < 4) throw new Bad(400, 'The password needs 4 characters or more.');
+  if (kind !== 'pppoe') return hashPass(p);
+  if (!/^[\w.-]{4,32}$/.test(p)) throw new Bad(400, 'A PPPoE password can have up to 32 letters, numbers, dots, dashes and underscores.');
+  return `r${randomHex(4)}:${p}`;
+}
 async function hmac(env, msg) {
   if (!env.ADMIN_PASSWORD || env.ADMIN_PASSWORD.length < 10) throw new Bad(500, 'Set ADMIN_PASSWORD on the server (10 characters or more).');
   const key = await crypto.subtle.importKey('raw', enc(env.ADMIN_PASSWORD), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
@@ -64,6 +72,7 @@ const ACCT = `SELECT a.*, p.name plan, p.mbps, p.cap_mb, p.hours FROM accounts a
 const currentFor = (env, routerId, mac, now) =>
   one(env, `${ACCT} WHERE a.router_id=? AND a.mac=? AND a.paused=0 AND a.expires_at>? ORDER BY a.activated_at DESC, a.id DESC LIMIT 1`, routerId, mac, now);
 const usedToday = (a, entry, day) => (a.day === day ? a.used : 0) + (entry && entry.id === a.id && entry.day === day ? entry.pend : 0);
+const liveKey = a => a.kind === 'pppoe' ? 'ppp:' + a.username : a.mac; // where routers.live keeps the running session
 const isCapped = (a, used) => a.cap_mb > 0 && used >= a.cap_mb * 1e6;
 const view = (a, entry, now) => {
   const used = usedToday(a, entry, dayOf(now));
@@ -74,21 +83,39 @@ const view = (a, entry, now) => {
 // The router posts who is connected; the answer lists only the changes it must make:
 // Lines it posts: V version, A active session, H waiting device, G session that ended since the last report.
 //   L,mac,ip,3000k  log this device in at this speed      K,mac  kick this device out
+// PPPoE lines it posts: S login stored on the router with its rate and password revision, P running session.
+//   U,=user,=password,3000k,revision  store this login and restart its session      X,=user  remove this login
+//   (the = keeps RouterOS from reading a name like 0712345678 as a number)
 export async function sync(env, router, body, now) {
-  const day = dayOf(now), old = JSON.parse(router.live), live = {}, hosts = new Map(), act = new Map(), gone = [], seen = {}; // seen: devices without a session, 1 = has not paid
+  const day = dayOf(now), old = JSON.parse(router.live), live = {}, hosts = new Map(), act = new Map(), gone = [], ppp = new Map(), secrets = new Map(), seen = {}; // seen: devices without a session, 1 = has not paid
   let info = router.info;
   for (const line of body.split('\n')) {
     const f = line.trim().split(',');
     if (f[0] === 'V') info = f.slice(1).join(' · ').slice(0, 80);
+    else if (f[0] === 'S') secrets.set(f[1], f[2]);
+    else if (f[0] === 'P') ppp.set(f[1], { ip: f[2], n: (Number(f[3]) || 0) + (Number(f[4]) || 0) });
     else if (!/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(f[1]) || !/^[\d.]+$/.test(f[2])) continue;
     else if (f[0] === 'H') hosts.set(f[1], f[2]);
     else if (f[0] === 'G') gone.push([f[1], (Number(f[2]) || 0) + (Number(f[3]) || 0)]);
     else if (f[0] === 'A') act.set(f[1], { ip: f[2], user: f[3] || '', n: (Number(f[4]) || 0) + (Number(f[5]) || 0) });
   }
-  const want = new Map((await all(env, `${ACCT} WHERE a.router_id=? AND a.paused=0 AND a.expires_at>? ORDER BY a.activated_at, a.id`, router.id, now)).map(a => [a.mac, a]));
+  const want = new Map((await all(env, `${ACCT} WHERE a.router_id=? AND a.paused=0 AND a.expires_at>? AND a.kind<>'pppoe' ORDER BY a.activated_at, a.id`, router.id, now)).map(a => [a.mac, a]));
   const out = [], writes = [];
   const flush = o => o.pend > 0 && writes.push(q(env, 'UPDATE accounts SET used=CASE WHEN day=? THEN used+? ELSE ? END, day=? WHERE id=?', o.day, o.pend, o.pend, o.day, o.id));
   const rate = (a, used) => (isCapped(a, used) ? SLOW_KBPS : Math.round(a.mbps * 1000)) + 'k';
+
+  // Adds a session's new traffic to its account and keeps the session for the next report.
+  const track = (key, a, ip, n) => {
+    const o = old[key], delta = o && n >= o.n ? n - o.n : n; // counters restart at zero with every new session
+    const e = { id: a.id, ip, n, day, pend: delta, kbps: Math.round(delta * 8 / Math.max(1000, now - router.seen_at)) };
+    if (o && o.id === a.id && o.day === day) e.pend += o.pend; else if (o) flush(o);
+    delete old[key];
+    const used = usedToday(a, e, day);
+    if (e.pend >= FLUSH) { flush(e); e.pend = 0; }
+    live[key] = e;
+    return { used, delta };
+  };
+  const drop = (key, n) => { const o = old[key]; if (o) flush({ ...o, pend: o.pend + (n >= o.n ? n - o.n : n) }); delete old[key]; };
 
   // Without this a device could log itself out just before every report and never be counted.
   for (const [mac, n] of gone) {
@@ -97,22 +124,12 @@ export async function sync(env, router, body, now) {
   }
   for (const [mac, x] of act) {
     if (!x.user.startsWith('sb-')) continue; // a login the owner made by hand on the router
-    const a = want.get(mac), o = old[mac];
-    const delta = o && x.n >= o.n ? x.n - o.n : x.n; // counters restart at zero with every new session
-    if (!a) {
-      if (o) { flush({ ...o, pend: o.pend + delta }); delete old[mac]; }
-      out.push(`K,${mac}`); seen[mac] = 1;
-      continue;
-    }
-    const e = { id: a.id, ip: x.ip, n: x.n, day, pend: delta, kbps: Math.round(delta * 8 / Math.max(1000, now - router.seen_at)) };
-    if (o && o.id === a.id && o.day === day) e.pend += o.pend; else if (o) flush(o);
-    delete old[mac];
-    const r = rate(a, usedToday(a, e, day));
+    const a = want.get(mac);
+    if (!a) { drop(mac, x.n); out.push(`K,${mac}`); seen[mac] = 1; continue; }
+    const { used, delta } = track(mac, a, x.ip, x.n), r = rate(a, used);
     // The device has a new address and the old one is silent: move the session.
     const ip = delta === 0 && hosts.get(mac) || x.ip;
     if (x.user !== 'sb-' + r || ip !== x.ip) out.push(`L,${mac},${ip},${r}`);
-    if (e.pend >= FLUSH) { flush(e); e.pend = 0; }
-    live[mac] = e;
   }
   for (const [mac, ip] of hosts) {
     if (act.has(mac)) continue;
@@ -120,6 +137,24 @@ export async function sync(env, router, body, now) {
     if (a) out.push(`L,${mac},${ip},${rate(a, usedToday(a, old[mac], day))}`); 
     seen[mac] = a ? 0 : 1;
   }
+
+  const subs = new Map((await all(env, `${ACCT} WHERE a.router_id=? AND a.kind='pppoe'`, router.id)).map(a => [a.username, a]));
+  const allowed = a => a && !a.paused && (!a.expires_at || a.expires_at > now), speed = new Map();
+  for (const [name, x] of ppp) {
+    const a = subs.get(name);
+    if (!a) { drop('ppp:' + name, x.n); continue; } // deleted here, or a login the owner made by hand on the router
+    if (!allowed(a)) { drop('ppp:' + name, x.n); if (!secrets.has(name)) out.push(`X,=${name}`); continue; }
+    if (!a.expires_at) writes.push(q(env, 'UPDATE accounts SET activated_at=?, expires_at=? WHERE id=? AND expires_at IS NULL', now, now + a.hours * 36e5, a.id));
+    speed.set(name, rate(a, track('ppp:' + name, a, x.ip, x.n).used));
+  }
+  for (const name of secrets.keys()) if (!allowed(subs.get(name))) out.push(`X,=${name}`);
+  let room = 40; // a new router gets its logins in portions, so one answer stays small
+  for (const [name, a] of subs) {
+    if (!allowed(a)) continue;
+    const r = speed.get(name) || rate(a, usedToday(a, old['ppp:' + name], day)), [rev, pass] = a.pass.split(':');
+    if (secrets.get(name) !== `${r}-${rev}` && room-- > 0) out.push(`U,=${name},=${pass},${r},${rev}`);
+  }
+
   for (const o of Object.values(old)) flush(o); // sessions that ended since the last report
   writes.push(q(env, 'UPDATE routers SET live=?, info=?, hosts=?, seen_at=? WHERE id=?', JSON.stringify(live), info, JSON.stringify(seen), now, router.id));
   await env.DB.batch(writes);
@@ -252,7 +287,7 @@ async function portal(env, req, url, path) {
     await limit(env, tries, 10, 3e5, 'Too many wrong tries. Wait five minutes.');
     await limit(env, 'login-ip:' + ipOf(req), 300, 3e5, 'Too many tries from this network. Wait five minutes.');
     const code = String(b.voucher || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-    const a = b.voucher ? await one(env, `${ACCT} WHERE a.kind<>'login' AND (a.username=? OR a.id=(SELECT account_id FROM payments WHERE receipt=?)) LIMIT 1`, code, code)
+    const a = b.voucher ? await one(env, `${ACCT} WHERE a.kind IN ('mpesa','voucher') AND (a.username=? OR a.id=(SELECT account_id FROM payments WHERE receipt=?)) LIMIT 1`, code, code)
       : await one(env, `${ACCT} WHERE a.username=? AND a.kind='login'`, String(b.username || '').trim().toLowerCase());
     if (!a || (!b.voucher && !same(a.pass, await hashPass(String(b.password || ''), a.pass.split(':')[0]))))
       throw new Bad(403, b.voucher ? 'That code is not valid.' : 'Wrong username or password.');
@@ -289,7 +324,7 @@ async function admin(env, req, url, [what, id]) {
     const routers = await all(env, 'SELECT * FROM routers'), today = dayOf(now) * DAY - EAT;
     const byId = new Map(routers.map(r => [r.id, { ...r, live: JSON.parse(r.live) }]));
     const rows = (await all(env, `${ACCT} WHERE a.router_id IS NOT NULL AND a.expires_at>? ORDER BY a.activated_at DESC LIMIT 1000`, now)).map(a => {
-      const r = byId.get(a.router_id), e = r?.live[a.mac], on = !a.paused && e?.id === a.id && r.seen_at > now - 6e4;
+      const r = byId.get(a.router_id), e = r?.live[liveKey(a)], on = !a.paused && e?.id === a.id && r.seen_at > now - 6e4;
       return { id: a.id, who: a.kind === 'mpesa' ? a.phone : a.username, code: a.kind === 'mpesa' ? a.username : '', kind: a.kind, mac: a.mac, ip: on ? e.ip : '', router: r?.name || '', kbps: on ? e.kbps : 0, paused: !!a.paused, online: on, ...view(a, e, now) };
     });
     const paid = await one(env, 'SELECT COALESCE(SUM(amount),0) s, COUNT(*) n FROM payments WHERE paid_at>=?', today);
@@ -301,9 +336,9 @@ async function admin(env, req, url, [what, id]) {
     if (req.method === 'POST' && !id) {
       const user = strOf(b.username, 32, 'Username').toLowerCase(), pkg = await packageOf(env, b.package_id);
       if (!/^[a-z0-9._-]+$/.test(user)) throw new Bad(400, 'Use only letters, numbers, dot, dash and underscore in the username.');
-      if (String(b.password || '').length < 4) throw new Bad(400, 'The password needs 4 characters or more.');
+      const kind = b.kind === 'pppoe' ? 'pppoe' : 'login', router = kind === 'pppoe' ? (await routerOf(env, b.router_id)).id : null, pass = await passFor(kind, b.password);
       if (await one(env, 'SELECT 1 FROM accounts WHERE username=?', user)) throw new Bad(409, 'That username is taken.');
-      await run(env, "INSERT INTO accounts (kind,username,pass,package_id,created_at) VALUES ('login',?,?,?,?)", user, await hashPass(String(b.password)), pkg.id, now);
+      await run(env, 'INSERT INTO accounts (kind,username,pass,package_id,router_id,created_at) VALUES (?,?,?,?,?,?)', kind, user, pass, pkg.id, router, now);
       return { ok: true };
     }
     const a = await one(env, `${ACCT} WHERE a.id=?`, Number(id) || 0) || bad(404, 'Account not found.');
@@ -311,10 +346,8 @@ async function admin(env, req, url, [what, id]) {
     // Disconnect covers every package on that device, or an older one would let it straight back in.
     else if (b.action === 'disconnect' || b.action === 'reconnect') await run(env, 'UPDATE accounts SET paused=? WHERE id=? OR (router_id=? AND mac=? AND expires_at>?)', b.action === 'disconnect' ? 1 : 0, a.id, a.router_id, a.mac, now);
     else if (b.action === 'renew') await run(env, 'UPDATE accounts SET expires_at=CASE WHEN expires_at IS NULL THEN NULL ELSE MAX(expires_at,?)+? END, used=0, paused=0 WHERE id=?', now, a.hours * 36e5, a.id);
-    else if (b.action === 'password') {
-      if (String(b.password || '').length < 4) throw new Bad(400, 'The password needs 4 characters or more.');
-      await run(env, 'UPDATE accounts SET pass=? WHERE id=?', await hashPass(String(b.password)), a.id);
-    } else throw new Bad(400, 'Unknown action');
+    else if (b.action === 'password') await run(env, 'UPDATE accounts SET pass=? WHERE id=?', await passFor(a.kind, b.password), a.id);
+    else throw new Bad(400, 'Unknown action');
     return { ok: true };
   }
 
@@ -347,8 +380,8 @@ async function admin(env, req, url, [what, id]) {
   if (what === 'routers') {
     if (get) return (await all(env, 'SELECT id,name,token,iface,admin_mac,info,seen_at FROM routers ORDER BY id')).map(({ token, ...r }) => ({ ...r, online: r.seen_at > now - 6e4, install: `${url.origin}/r/${token}/install.rsc`, remove: `${url.origin}/r/${token}/uninstall.rsc` }));
     if (req.method === 'DELETE') {
-      const { n } = await one(env, 'SELECT COUNT(*) n FROM accounts WHERE router_id=? AND expires_at>?', Number(id), now);
-      if (n) throw new Bad(409, `${n} ${n === 1 ? 'customer still has' : 'customers still have'} time left on this router. Replacing the hardware? Keep this entry and run its install command on the new MikroTik.`);
+      const { n } = await one(env, "SELECT COUNT(*) n FROM accounts WHERE router_id=? AND (expires_at>? OR kind='pppoe')", Number(id), now);
+      if (n) throw new Bad(409, `${n} ${n === 1 ? 'customer still has' : 'customers still have'} time left or a PPPoE login on this router. Replacing the hardware? Keep this entry and run its install command on the new MikroTik.`);
       await env.DB.batch([q(env, 'UPDATE accounts SET router_id=NULL, mac=NULL WHERE router_id=?', Number(id)), q(env, 'DELETE FROM routers WHERE id=?', Number(id))]);
       return { ok: true };
     }

@@ -31,6 +31,16 @@ const syncScript = url => `:global sbBusy
     :foreach i in=[/ip hotspot host find where !authorized !bypassed] do={
       :do { :set sbData ($sbData . "H," . [/ip hotspot host get $i mac-address] . "," . [/ip hotspot host get $i address] . "\\n") } on-error={}
     }
+    :foreach i in=[/ppp secret find where comment~"^sb:"] do={
+      :do { :set sbData ($sbData . "S," . [/ppp secret get $i name] . "," . [:pick [/ppp secret get $i comment] 3 60] . "\\n") } on-error={}
+    }
+    :foreach i in=[/ppp active find where service=pppoe] do={
+      :do {
+        :local sbName [/ppp active get $i name]
+        :local sbLink [/interface find where name=("<pppoe-" . $sbName . ">")]
+        :set sbData ($sbData . "P," . $sbName . "," . [/ppp active get $i address] . "," . [/interface get $sbLink rx-byte] . "," . [/interface get $sbLink tx-byte] . "\\n")
+      } on-error={}
+    }
     :local sbRest ([/tool fetch url="${url}" http-method=post http-data=$sbData check-certificate=$sbCert output=user as-value]->"data")
     :do { /ip firewall address-list remove $sbGone } on-error={}
     :while ([:len $sbRest] > 0) do={
@@ -40,8 +50,29 @@ const syncScript = url => `:global sbBusy
       :set sbRest [:pick $sbRest ($sbEnd + 1) [:len $sbRest]]
       :local sbDo [:tostr [:pick $sbLine 0]]
       :local sbMac [:tostr [:pick $sbLine 1]]
-      :local sbOld [/ip hotspot active find where mac-address=$sbMac]
       :do {
+        :if (($sbDo = "U") or ($sbDo = "X")) do={
+          :local sbName [:pick $sbMac 1 99]
+          :local sbSec [/ppp secret find where name=$sbName comment~"^sb:"]
+          :if ($sbDo = "U") do={
+            :local sbPw [:pick [:tostr [:pick $sbLine 2]] 1 99]
+            :local sbRate [:tostr [:pick $sbLine 3]]
+            :local sbProf ("sb-ppp-" . $sbRate)
+            :local sbTag ("sb:" . $sbRate . "-" . [:tostr [:pick $sbLine 4]])
+            :if ([:len [/ppp profile find where name=$sbProf]] = 0) do={
+              /ppp profile add name=$sbProf local-address=10.5.60.1 remote-address=spotbill-ppp dns-server=8.8.8.8,1.1.1.1 rate-limit=($sbRate . "/" . $sbRate) only-one=yes change-tcp-mss=yes
+            }
+            :if ([:len $sbSec] = 0) do={
+              /ppp secret add name=$sbName password=$sbPw service=pppoe profile=$sbProf comment=$sbTag
+            } else={
+              /ppp secret set $sbSec password=$sbPw profile=$sbProf comment=$sbTag disabled=no
+            }
+          } else={ :if ([:len $sbSec] > 0) do={ /ppp secret set $sbSec disabled=yes } }
+          /ppp active remove [find where name=$sbName service=pppoe]
+          :if (($sbDo = "X") and ([:len $sbSec] > 0)) do={ /ppp secret remove $sbSec }
+        }
+        :local sbOld ""
+        :if (($sbDo = "L") or ($sbDo = "K")) do={ :set sbOld [/ip hotspot active find where mac-address=$sbMac] }
         :if ([:len $sbOld] > 0) do={
           /ip hotspot active remove $sbOld
           :delay 300ms
@@ -74,6 +105,14 @@ const REMOVE = `:do { /system scheduler remove [find where name="spotbill-timer"
 :do { /ip hotspot walled-garden ip remove [find where comment="spotbill"] } on-error={}
 :do { /ip firewall address-list remove [find where list="spotbill-out"] } on-error={}
 :do { /ip hotspot ip-binding remove [find where comment="spotbill"] } on-error={}
+:foreach i in=[/ppp secret find where comment~"^sb:"] do={
+  :do { /ppp secret set $i disabled=yes; /ppp active remove [find where name=[/ppp secret get $i name] service=pppoe] } on-error={}
+  :do { /ppp secret remove $i } on-error={}
+}
+:do { /ppp profile remove [find where name~"^sb-ppp-"] } on-error={}
+:do { /interface pppoe-server server remove [find where service-name="spotbill"] } on-error={}
+:do { /ip pool remove [find where name="spotbill-ppp"] } on-error={}
+:do { /ip firewall nat remove [find where comment="spotbill-ppp"] } on-error={}
 :do { [[:parse "/ipv6 firewall filter remove [find where comment=\\"spotbill\\"]"]] } on-error={}
 `;
 
@@ -124,6 +163,12 @@ ${r.admin_mac ? `/ip hotspot ip-binding add mac-address=${r.admin_mac} type=bypa
 :if ([/system resource get version]~"^(6|7[.][0-4][^0-9])") do={
   /ip hotspot walled-garden ip add dst-host="${host}" action=accept comment=spotbill
   :log warning "spotbill: update RouterOS to 7.5 or newer, or non-payers can reach other sites that share the server's addresses"
+}
+# PPPoE, for customers whose own router signs in with a username and password. Nobody can connect until you create a login.
+/ip pool add name=spotbill-ppp ranges=10.5.60.10-10.5.63.254
+/ip firewall nat add chain=srcnat src-address=10.5.60.0/22 action=masquerade comment=spotbill-ppp
+:if ([:len [/interface pppoe-server server find where interface=$sbIf]] = 0) do={
+  /interface pppoe-server server add service-name=spotbill interface=$sbIf authentication=pap,chap,mschap1,mschap2 one-session-per-host=yes disabled=no
 }
 # FastTrack skips speed limits, and the hotspot does not see IPv6, so both would give free or unlimited internet
 # (!disabled, not disabled=no: RouterOS leaves the field out of enabled rules, so disabled=no finds nothing)

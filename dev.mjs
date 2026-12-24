@@ -40,12 +40,14 @@ const { token } = await post('/a/login', { password: env.ADMIN_PASSWORD });
 await post('/a/routers', { name: 'Main MikroTik', iface: 'bridge', admin_mac: 'AA:BB:CC:DD:EE:FF' }, token);
 await post('/a/settings', { business: 'Mtaa WiFi', support: '0700 000 000', mpesa: { type: 'paybill', shortcode: '174379', key: 'demo', secret: 'demo', passkey: 'demo' } }, token);
 await post('/a/accounts', { username: 'jane', password: 'jane1', package_id: 3 }, token);
+await post('/a/accounts', { kind: 'pppoe', username: 'kamau-shop', password: 'shop1', package_id: 2, router_id: 1 }, token);
 const { codes } = await post('/a/vouchers', { package_id: 2, count: 4 }, token);
 
 // ---------- pretend MikroTik: speaks the same lines as worker/routeros.js, every 3 seconds ----------
 const key = env.DB.raw.prepare('SELECT token FROM routers').get().token;
 const hosts = new Map([[me, '10.5.50.10'], [dev('A1'), '10.5.50.21'], [dev('A2'), '10.5.50.22'], [dev('A3'), '10.5.50.23'], [dev('A4'), '10.5.50.24']]);
 const active = new Map();
+const ppp = new Map(); // logins stored on the router; each is a customer router that is always dialled in
 let gone = [];
 const end = mac => { const a = active.get(mac); if (a) gone.push(`G,${mac},${Math.round(a.down / 9)},${Math.round(a.down)}`); active.delete(mac); };
 async function tick() {
@@ -54,9 +56,13 @@ async function tick() {
   gone = [];
   for (const [mac, a] of active) lines.push(`A,${mac},${hosts.get(mac)},${a.user},${Math.round(a.down / 9)},${Math.round(a.down)}`);
   for (const [mac, ip] of hosts) if (!active.has(mac)) lines.push(`H,${mac},${ip}`);
+  for (const [name, s] of ppp) { s.down += parseInt(s.rate) * 125 * 3 * Math.random(); lines.push(`S,${name},${s.rate}-${s.rev}`, `P,${name},10.5.60.10,${Math.round(s.down / 9)},${Math.round(s.down)}`); }
   const out = await (await fetch(`${API}/r/${key}/sync`, { method: 'POST', body: lines.join('\n') })).text();
   for (const l of out.split('\n').filter(Boolean)) {
-    const [cmd, mac, , rate] = l.split(',');
+    const [cmd, mac, , rate, rev] = l.split(',');
+    if (cmd === 'U') ppp.set(mac.slice(1), { rate, rev, down: 0 });
+    if (cmd === 'X') ppp.delete(mac.slice(1));
+    if ('UX'.includes(cmd)) continue;
     end(mac);
     if (cmd === 'L') active.set(mac, { user: 'sb-' + rate, down: 0 });
   }

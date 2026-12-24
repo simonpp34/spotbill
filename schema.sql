@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS packages (
   hours INTEGER NOT NULL, cap_mb INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1
 );
 
--- One row is one right to use the internet: an M-Pesa purchase, a voucher or a username.
+-- One row is one right to use the internet: an M-Pesa purchase, a voucher, a username or a PPPoE login.
 -- username holds the voucher code too, and the code that moves an M-Pesa purchase to another device.
 CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY, kind TEXT NOT NULL, username TEXT UNIQUE, pass TEXT, phone TEXT,
@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS accounts (
   paused INTEGER NOT NULL DEFAULT 0, day INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS accounts_live ON accounts (router_id, expires_at);
+CREATE INDEX IF NOT EXISTS accounts_pppoe ON accounts (router_id) WHERE kind='pppoe';
 
 CREATE TABLE IF NOT EXISTS payments (
   id INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE, hook TEXT NOT NULL UNIQUE,
