@@ -1,5 +1,5 @@
 // Local demo: the real server and pages, with a pretend MikroTik and a pretend M-Pesa. No money moves.
-//   http://localhost:8787  admin website (password: demo-password)
+//   http://localhost:8787  admin website (username: admin, password: demo-password; a member: juma-net, demo-member)
 //   http://localhost:8788  what a customer sees when joining the WiFi
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
@@ -36,7 +36,8 @@ const post = async (path, body, token) => (await fetch(API + path, { method: 'PO
 
 // ---------- demo data ----------
 const me = '02:00:00:00:00:01', dev = n => '4C:5E:0C:10:20:' + n;
-const { token } = await post('/a/login', { password: env.ADMIN_PASSWORD });
+const { token } = await post('/a/login', { username: 'admin', password: env.ADMIN_PASSWORD });
+await post('/a/members', { name: 'Juma Net', username: 'juma-net', password: 'demo-member' }, token);
 await post('/a/routers', { name: 'Main MikroTik', iface: 'bridge', admin_mac: 'AA:BB:CC:DD:EE:FF' }, token);
 await post('/a/settings', { business: 'Mtaa WiFi', support: '0700 000 000', mpesa: { type: 'paybill', shortcode: '174379', key: 'demo', secret: 'demo', passkey: 'demo' } }, token);
 await post('/a/accounts', { username: 'jane', password: 'jane1', package_id: 3 }, token);
@@ -79,4 +80,4 @@ http.createServer(async (req, res) => {
   const html = await (await fetch(`${API}/r/${key}/login.html`)).text();
   res.setHeader('content-type', TYPES.html).end(html.replace('$(logged-in)', on ? 'yes' : 'no').replace('$(mac)', me).replace('$(link-status)', 'http://localhost:8788/status'));
 }).listen(8788);
-console.log(`Admin:    ${API}  (password: ${env.ADMIN_PASSWORD})\nCustomer: http://localhost:8788\nVouchers to try: ${codes.slice(1).join(' ')}\nPhone numbers ending in 00 pretend to cancel.`);
+console.log(`Admin:    ${API}  (username: admin, password: ${env.ADMIN_PASSWORD})\nCustomer: http://localhost:8788\nVouchers to try: ${codes.slice(1).join(' ')}\nPhone numbers ending in 00 pretend to cancel.`);

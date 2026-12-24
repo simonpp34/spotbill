@@ -48,8 +48,10 @@ input.t:focus{outline:3px solid var(--sun);outline-offset:1px;border-color:var(-
 .run i{display:block;height:100%;width:35%;background:var(--sun);border-radius:3px;animation:run 1.3s ease-in-out infinite}
 @keyframes run{from{transform:translateX(-100%)}to{transform:translateX(290%)}}
 @media (prefers-reduced-motion:reduce){.run i{animation:none;width:100%}}
+.yes{display:flex;align-items:center;gap:10px;font-size:28px;font-weight:800;letter-spacing:-.02em;color:var(--go);margin-bottom:14px}
+.yes circle{fill:var(--go)}.yes path{fill:none;stroke:var(--go-ink);stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round}
 .now{display:flex;justify-content:space-between;align-items:baseline;gap:12px}
-.now strong{font-size:30px;font-weight:800;letter-spacing:-.03em}
+.now strong{font-size:22px;font-weight:800;letter-spacing:-.03em}
 .bar{height:12px;border-radius:6px;background:var(--bg);overflow:hidden;margin:14px 0 8px}
 .bar i{display:block;height:100%;background:var(--go)}
 .slow .bar i{background:var(--sun)}
@@ -65,6 +67,7 @@ footer a{color:inherit;display:inline-block;padding:10px}
 <main>
   <section id="wait" class="wait" hidden role="status"><h2 id="wt"></h2><p id="wp"></p><div class="run"><i></i></div></section>
   <section id="me" hidden>
+    <h2 class="yes"><svg viewBox="0 0 24 24" width="34" height="34" aria-hidden="true"><circle cx="12" cy="12" r="12"/><path d="M6.5 12.5l3.7 3.7 7.3-8"/></svg>Connected</h2>
     <div class="now"><strong id="mspeed"></strong><span id="mplan" class="soft"></span></div>
     <div class="bar"><i id="mbar"></i></div>
     <p id="mused"></p><p id="mend" class="soft"></p>
@@ -125,7 +128,7 @@ function when(t) {
 function draw() {
   var me = info.me;
   document.title = el('biz').textContent = info.business;
-  el('sub').textContent = online && me ? 'You are connected' : info.mpesa ? 'Pay, use a voucher or sign in to get online' : 'Use a voucher or sign in to get online';
+  el('sub').textContent = online && me ? 'You can use the internet now' : info.mpesa ? 'Pay, use a voucher or sign in to get online' : 'Use a voucher or sign in to get online';
   el('me').hidden = el('more').hidden = !(online && me);
   if (online && me) {
     el('mspeed').textContent = me.slowed ? '200 Kb/s' : me.mbps + ' Mb/s';

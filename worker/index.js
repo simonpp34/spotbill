@@ -28,6 +28,7 @@ export const phoneOf = v => {
 };
 const intOf = (v, lo, hi, what) => { const n = Number(v); if (v === '' || v == null || !Number.isInteger(n) || n < lo || n > hi) throw new Bad(400, `${what} must be a whole number from ${lo} to ${hi}.`); return n; };
 const strOf = (v, max, what) => { const s = String(v ?? '').trim(); if (!s || s.length > max) throw new Bad(400, `${what} is required (up to ${max} characters).`); return s; };
+const userOf = v => { const u = strOf(v, 32, 'Username').toLowerCase(); return /^[a-z0-9._-]+$/.test(u) ? u : bad(400, 'Use only letters, numbers, dot, dash and underscore in the username.'); };
 // Only devices the router has just reported may pay or sign in, so nobody can do it from outside the WiFi.
 const presentOf = (router, v) => {
   const mac = macOf(v);
@@ -35,7 +36,8 @@ const presentOf = (router, v) => {
   return mac;
 };
 const routerOf = async (env, id) => (await one(env, 'SELECT * FROM routers WHERE id=?', Number(id) || 0)) || bad(404, 'This router is not registered.');
-const packageOf = async (env, id) => (await one(env, 'SELECT * FROM packages WHERE id=? AND active=1', Number(id) || 0)) || bad(404, 'That package is no longer sold.');
+const myRouter = async (env, id, owner) => { const r = await routerOf(env, id); return r.owner_id === owner ? r : bad(404, 'This router is not registered.'); };
+const packageOf = async (env, id, owner) => (await one(env, 'SELECT * FROM packages WHERE id=? AND owner_id=? AND active=1', Number(id) || 0, owner)) || bad(404, 'That package is no longer sold.');
 const bad = (s, m) => { throw new Bad(s, m); };
 
 async function limit(env, key, max, ms, msg) {
@@ -59,12 +61,36 @@ async function passFor(kind, v) {
   if (!/^[\w.-]{4,32}$/.test(p)) throw new Bad(400, 'A PPPoE password can have up to 32 letters, numbers, dots, dashes and underscores.');
   return `r${randomHex(4)}:${p}`;
 }
-async function hmac(env, msg) {
-  if (!env.ADMIN_PASSWORD || env.ADMIN_PASSWORD.length < 10) throw new Bad(500, 'Set ADMIN_PASSWORD on the server (10 characters or more).');
-  const key = await crypto.subtle.importKey('raw', enc(env.ADMIN_PASSWORD), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+async function hmac(secret, msg) {
+  const key = await crypto.subtle.importKey('raw', enc(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   return hex(await crypto.subtle.sign('HMAC', key, enc(msg)));
 }
 const same = (a, b) => { if (a.length !== b.length) return false; let d = 0; for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i); return d === 0; };
+
+// ---------- admins ----------
+// Every admin has their own routers, packages, customers, payments and M-Pesa (owner_id). Number 1 is the main admin, who adds and removes the others.
+const MAIN = 1;
+// Sessions of added admins are signed with their own random key: signed with ADMIN_PASSWORD, they could use theirs to guess it offline.
+const keyOf = (env, o) => o.id !== MAIN ? o.key : env.ADMIN_PASSWORD?.length >= 10 ? env.ADMIN_PASSWORD : bad(500, 'Set ADMIN_PASSWORD on the server (10 characters or more).');
+const adminPass = v => String(v || '').length >= 8 ? hashPass(String(v)) : bad(400, 'The password needs 8 characters or more.');
+async function signIn(env, req, b, now) {
+  const user = String(b.username || '').trim().toLowerCase().slice(0, 32), pass = String(b.password || ''), tries = `admin:${user}:${ipOf(req)}`;
+  await limit(env, tries, 20, 6e5, 'Too many wrong tries from this network. Wait ten minutes, or sign in over mobile data.');
+  const o = await one(env, 'SELECT * FROM owners WHERE username=?', user);
+  const ok = o?.id === MAIN ? same(await hmac(keyOf(env, o), 'pw'), await hmac(pass || '-', 'pw')) : same(await hashPass(pass, (o?.pass || '').split(':')[0]), o?.pass || '');
+  if (!ok) throw new Bad(403, 'Wrong username or password.');
+  if (!o.active) throw new Bad(403, 'This admin was removed. Contact the main admin.');
+  await run(env, 'DELETE FROM limits WHERE key=?', tries);
+  const exp = `${o.id}.${now + 7 * DAY}`;
+  return { token: exp + '.' + await hmac(keyOf(env, o), 'session:' + exp) };
+}
+const isOpen = (env, owner) => one(env, 'SELECT 1 FROM owners WHERE id=? AND active=1', owner);
+async function signedIn(env, req, now) {
+  const [id, exp, sig] = (req.headers.get('authorization') || '').replace('Bearer ', '').split('.');
+  const o = sig && Number(exp) > now && await one(env, 'SELECT * FROM owners WHERE id=? AND active=1', Number(id) || 0);
+  if (!o || !same(sig, await hmac(keyOf(env, o), `session:${id}.${exp}`))) throw new Bad(401, 'Sign in again.');
+  return o.id;
+}
 
 // ---------- accounts ----------
 const ACCT = `SELECT a.*, p.name plan, p.mbps, p.cap_mb, p.hours FROM accounts a JOIN packages p ON p.id=a.package_id`;
@@ -162,7 +188,7 @@ export async function sync(env, router, body, now) {
 }
 
 // ---------- M-Pesa ----------
-const settings = async env => Object.fromEntries((await all(env, 'SELECT * FROM settings')).map(r => [r.key, JSON.parse(r.value)]));
+const settings = async (env, owner) => Object.fromEntries((await all(env, 'SELECT key,value FROM settings WHERE owner_id=?', owner)).map(r => [r.key, JSON.parse(r.value)]));
 const mpesaUrl = (env, m) => env.MPESA_BASE || (m.mode === 'live' ? 'https://api.safaricom.co.ke' : 'https://sandbox.safaricom.co.ke');
 
 async function mpesaToken(env, m) {
@@ -181,15 +207,15 @@ async function mpesaCall(env, m, path, extra) {
 }
 
 async function pay(env, origin, b) {
-  const router = await routerOf(env, b.router), mac = presentOf(router, b.mac), phone = phoneOf(b.phone), pkg = await packageOf(env, b.package);
-  const { mpesa: m, business } = await settings(env);
+  const router = await routerOf(env, b.router), mac = presentOf(router, b.mac), phone = phoneOf(b.phone), pkg = await packageOf(env, b.package, router.owner_id);
+  const { mpesa: m, business } = await settings(env, router.owner_id);
   if (!m?.key || !m.secret || !m.passkey || !m.shortcode) throw new Bad(503, 'M-Pesa payments are not set up yet. Use a voucher or ask the owner.');
   await limit(env, 'stk:' + phone, 2, 6e4, 'A request was just sent to this phone. Wait one minute, then try again.');
   await limit(env, 'stk-day:' + phone, 10, DAY, 'Too many requests to this phone today. Use a voucher or ask the owner.');
   await limit(env, 'stk-mac:' + mac, 3, 6e4, 'Wait one minute, then try again.');
   await limit(env, 'stk-router:' + router.id, 30, 6e4, 'Many people are paying right now. Try again in one minute.');
   const token = randomHex(16), hook = randomHex(24);
-  await run(env, 'INSERT INTO payments (token,hook,router_id,mac,phone,package_id,amount,created_at) VALUES (?,?,?,?,?,?,?,?)', token, hook, router.id, mac, phone, pkg.id, pkg.price, Date.now());
+  await run(env, 'INSERT INTO payments (owner_id,token,hook,router_id,mac,phone,package_id,amount,created_at) VALUES (?,?,?,?,?,?,?,?,?)', router.owner_id, token, hook, router.id, mac, phone, pkg.id, pkg.price, Date.now());
   let r;
   try {
     r = await mpesaCall(env, m, '/mpesa/stkpush/v1/processrequest', {
@@ -222,8 +248,8 @@ async function settle(env, p, receipt, now) {
   await env.DB.batch([
     extend
       ? q(env, `UPDATE accounts SET expires_at=expires_at+?, used=0, day=? WHERE id=? AND ${unpaid}`, ms, dayOf(now), cur.id, p.id)
-      : q(env, `INSERT INTO accounts (kind,username,phone,package_id,router_id,mac,created_at,activated_at,expires_at) SELECT 'mpesa',?,?,?,?,?,?,?,? WHERE ${unpaid}`, code, p.phone, p.package_id, p.router_id, p.mac, now, now, now + ms, p.id),
-    q(env, "UPDATE payments SET status='paid', error=NULL, paid_at=COALESCE(paid_at,?), receipt=COALESCE(?,receipt), account_id=COALESCE(account_id,?,(SELECT id FROM accounts WHERE username=?)) WHERE id=?", now, receipt, extend ? cur.id : null, code, p.id)
+      : q(env, `INSERT INTO accounts (owner_id,kind,username,phone,package_id,router_id,mac,created_at,activated_at,expires_at) SELECT ?,'mpesa',?,?,?,?,?,?,?,? WHERE ${unpaid}`, p.owner_id, code, p.phone, p.package_id, p.router_id, p.mac, now, now, now + ms, p.id),
+    q(env, "UPDATE payments SET status='paid', error=NULL, paid_at=COALESCE(paid_at,?), receipt=COALESCE(?,receipt), account_id=COALESCE(account_id,?,(SELECT id FROM accounts WHERE owner_id=? AND username=?)) WHERE id=?", now, receipt, extend ? cur.id : null, p.owner_id, code, p.id)
   ]);
 }
 
@@ -239,19 +265,19 @@ async function callback(env, hook, b) {
 }
 
 // Asks M-Pesa directly, for when a callback never arrives.
-async function verify(env, p, m) {
+async function verify(env, p) {
   const now = Date.now();
   const mine = await run(env, "UPDATE payments SET checked_at=? WHERE id=? AND status='pending' AND checked_at<?", now, p.id, now - 1e4);
   if (!mine.meta.changes || !p.checkout_id) return;
-  const r = await mpesaCall(env, m, '/mpesa/stkpushquery/v1/query', { CheckoutRequestID: p.checkout_id });
+  const r = await mpesaCall(env, (await settings(env, p.owner_id)).mpesa, '/mpesa/stkpushquery/v1/query', { CheckoutRequestID: p.checkout_id });
   const code = r.ResultCode == null ? '' : String(r.ResultCode);
   if (code === '0') await settle(env, p, null, now);
   else if (code && code !== '4999') await fail(env, p.hook, REASONS[code] || r.ResultDesc); // 4999 and errorCode answers mean: customer has not finished
 }
 async function checkPending(env) {
-  const now = Date.now(), { mpesa } = await settings(env);
-  for (const p of mpesa ? await all(env, "SELECT * FROM payments WHERE status='pending' AND created_at<? ORDER BY checked_at LIMIT 15", now - 6e4) : []) {
-    await verify(env, p, mpesa).catch(e => console.error('verify', p.id, e.message));
+  const now = Date.now();
+  for (const p of await all(env, "SELECT * FROM payments WHERE status='pending' AND created_at<? ORDER BY checked_at LIMIT 15", now - 6e4)) {
+    await verify(env, p).catch(e => console.error('verify', p.id, e.message));
     if (p.created_at < now - 9e5) await fail(env, p.hook, 'No answer from M-Pesa');
   }
   await run(env, 'DELETE FROM limits WHERE reset_at<?', now);
@@ -262,11 +288,11 @@ async function portal(env, req, url, path) {
   const now = Date.now();
   if (path === 'info') {
     const router = await routerOf(env, url.searchParams.get('router')), mac = macOf(url.searchParams.get('mac'));
-    const s = await settings(env), a = await currentFor(env, router.id, mac, now);
+    const s = await settings(env, router.owner_id), a = await currentFor(env, router.id, mac, now);
     const blocked = !a && !!await one(env, 'SELECT 1 FROM accounts WHERE router_id=? AND mac=? AND paused=1 AND expires_at>? LIMIT 1', router.id, mac, now);
     return {
       business: s.business || 'WiFi', support: s.support || '', mpesa: !!s.mpesa?.key, now, blocked,
-      packages: await all(env, 'SELECT id,name,mbps,price,hours,cap_mb FROM packages WHERE active=1 ORDER BY mbps, price'),
+      packages: await all(env, 'SELECT id,name,mbps,price,hours,cap_mb FROM packages WHERE owner_id=? AND active=1 ORDER BY mbps, price', router.owner_id),
       me: a && view(a, JSON.parse(router.live)[mac], now)
     };
   }
@@ -274,21 +300,23 @@ async function portal(env, req, url, path) {
     const find = () => one(env, 'SELECT * FROM payments WHERE token=?', url.searchParams.get('id') || '');
     let p = await find() || bad(404, 'Unknown payment');
     if (p.status === 'pending' && p.created_at < now - 15e3) {
-      await verify(env, p, (await settings(env)).mpesa).catch(e => console.error('verify', p.id, e.message));
+      await verify(env, p).catch(e => console.error('verify', p.id, e.message));
       p = await find();
     }
     return { status: p.status, error: p.error };
   }
   if (req.method !== 'POST') throw new Bad(404, 'Not found');
   const b = await req.json().catch(() => ({}));
+  // A removed admin sells nothing new. Customers who already paid keep their time.
+  if (!await isOpen(env, (await routerOf(env, b.router)).owner_id)) throw new Bad(403, 'This WiFi no longer sells internet. Contact the owner.');
   if (path === 'pay') return pay(env, url.origin, b);
   if (path === 'login') {
     const router = await routerOf(env, b.router), mac = presentOf(router, b.mac), tries = `login:${router.id}:${mac}`;
     await limit(env, tries, 10, 3e5, 'Too many wrong tries. Wait five minutes.');
     await limit(env, 'login-ip:' + ipOf(req), 300, 3e5, 'Too many tries from this network. Wait five minutes.');
     const code = String(b.voucher || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-    const a = b.voucher ? await one(env, `${ACCT} WHERE a.kind IN ('mpesa','voucher') AND (a.username=? OR a.id=(SELECT account_id FROM payments WHERE receipt=?)) LIMIT 1`, code, code)
-      : await one(env, `${ACCT} WHERE a.username=? AND a.kind='login'`, String(b.username || '').trim().toLowerCase());
+    const a = b.voucher ? await one(env, `${ACCT} WHERE a.kind IN ('mpesa','voucher') AND ((a.owner_id=? AND a.username=?) OR a.id=(SELECT account_id FROM payments WHERE receipt=? AND owner_id=?)) LIMIT 1`, router.owner_id, code, code, router.owner_id)
+      : await one(env, `${ACCT} WHERE a.owner_id=? AND a.username=? AND a.kind='login'`, router.owner_id, String(b.username || '').trim().toLowerCase());
     if (!a || (!b.voucher && !same(a.pass, await hashPass(String(b.password || ''), a.pass.split(':')[0]))))
       throw new Bad(403, b.voucher ? 'That code is not valid.' : 'Wrong username or password.');
     if (a.paused) throw new Bad(403, 'This account was disconnected. Contact the owner.');
@@ -309,39 +337,52 @@ const SECRETS = ['key', 'secret', 'passkey'];
 
 async function admin(env, req, url, [what, id]) {
   const now = Date.now(), get = req.method === 'GET', b = req.method === 'POST' ? await req.json().catch(() => ({})) : {};
-  if (what === 'login') {
-    const tries = 'admin:' + ipOf(req);
-    await limit(env, tries, 20, 6e5, 'Too many wrong tries from this network. Wait ten minutes, or sign in over mobile data.');
-    if (!same(await hmac(env, 'pw'), await hmac({ ADMIN_PASSWORD: String(b.password || '').padEnd(10) }, 'pw'))) throw new Bad(403, 'Wrong password.');
-    await run(env, 'DELETE FROM limits WHERE key=?', tries);
-    const exp = String(now + 7 * DAY);
-    return { token: exp + '.' + await hmac(env, 'session:' + exp) };
+  if (what === 'login') return signIn(env, req, b, now);
+  const me = await signedIn(env, req, now);
+
+  if (what === 'members') {
+    if (me !== MAIN) throw new Bad(403, 'Only the main admin can do this.');
+    if (get) return (await all(env, 'SELECT o.id,o.username,o.name,o.active,o.created_at,COUNT(r.id) routers,COALESCE(SUM(r.seen_at>?),0) up FROM owners o LEFT JOIN routers r ON r.owner_id=o.id GROUP BY o.id ORDER BY o.active DESC, o.id', now - 6e4)).map(o => ({ ...o, main: o.id === MAIN }));
+    if (!id) {
+      const user = userOf(b.username), name = strOf(b.name, 40, 'Business name'), pass = await adminPass(b.password), mine = '(SELECT id FROM owners WHERE username=?)';
+      if (await one(env, 'SELECT 1 FROM owners WHERE username=?', user)) throw new Bad(409, 'That username is taken.');
+      // A new admin starts with a copy of the main admin's packages and then changes their own.
+      await env.DB.batch([
+        q(env, 'INSERT INTO owners (username,name,pass,key,created_at) VALUES (?,?,?,?,?)', user, name, pass, randomHex(32), now),
+        q(env, `INSERT INTO packages (owner_id,name,mbps,price,hours,cap_mb) SELECT ${mine},name,mbps,price,hours,cap_mb FROM packages WHERE owner_id=? AND active=1`, user, MAIN),
+        q(env, `INSERT INTO settings (owner_id,key,value) VALUES (${mine},'business',?)`, user, JSON.stringify(name))
+      ]);
+      return { ok: true };
+    }
+    const o = Number(id) !== MAIN && await one(env, 'SELECT id FROM owners WHERE id=?', Number(id) || 0) || bad(404, 'Admin not found.');
+    // Removing keeps their data, so a mistake can be undone. A new key ends every open session.
+    if (b.action === 'remove' || b.action === 'restore') await run(env, 'UPDATE owners SET active=?, key=? WHERE id=?', b.action === 'restore' ? 1 : 0, randomHex(32), o.id);
+    else if (b.action === 'password') await run(env, 'UPDATE owners SET pass=?, key=? WHERE id=?', await adminPass(b.password), randomHex(32), o.id);
+    else throw new Bad(400, 'Unknown action');
+    return { ok: true };
   }
-  const [exp, sig] = (req.headers.get('authorization') || '').replace('Bearer ', '').split('.');
-  if (!sig || Number(exp) < now || !same(sig, await hmac(env, 'session:' + exp))) throw new Bad(401, 'Sign in again.');
 
   if (what === 'online' && get) {
-    const routers = await all(env, 'SELECT * FROM routers'), today = dayOf(now) * DAY - EAT;
+    const routers = await all(env, 'SELECT * FROM routers WHERE owner_id=?', me), today = dayOf(now) * DAY - EAT;
     const byId = new Map(routers.map(r => [r.id, { ...r, live: JSON.parse(r.live) }]));
-    const rows = (await all(env, `${ACCT} WHERE a.router_id IS NOT NULL AND a.expires_at>? ORDER BY a.activated_at DESC LIMIT 1000`, now)).map(a => {
+    const rows = (await all(env, `${ACCT} WHERE a.owner_id=? AND a.router_id IS NOT NULL AND a.expires_at>? ORDER BY a.activated_at DESC LIMIT 1000`, me, now)).map(a => {
       const r = byId.get(a.router_id), e = r?.live[liveKey(a)], on = !a.paused && e?.id === a.id && r.seen_at > now - 6e4;
       return { id: a.id, who: a.kind === 'mpesa' ? a.phone : a.username, code: a.kind === 'mpesa' ? a.username : '', kind: a.kind, mac: a.mac, ip: on ? e.ip : '', router: r?.name || '', kbps: on ? e.kbps : 0, paused: !!a.paused, online: on, ...view(a, e, now) };
     });
-    const paid = await one(env, 'SELECT COALESCE(SUM(amount),0) s, COUNT(*) n FROM payments WHERE paid_at>=?', today);
+    const paid = await one(env, 'SELECT COALESCE(SUM(amount),0) s, COUNT(*) n FROM payments WHERE owner_id=? AND paid_at>=?', me, today);
     return { rows, revenue: paid.s, sales: paid.n, waiting: routers.reduce((n, r) => n + (r.seen_at > now - 6e4 ? Object.values(JSON.parse(r.hosts)).filter(Boolean).length : 0), 0), routers: routers.length, routersUp: routers.filter(r => r.seen_at > now - 6e4).length, now };
   }
 
   if (what === 'accounts') {
-    if (get) return all(env, `SELECT a.id,a.kind,a.username,a.mac,a.created_at,a.activated_at,a.expires_at,a.paused,p.name plan,p.mbps FROM accounts a JOIN packages p ON p.id=a.package_id WHERE a.kind=? ORDER BY a.id DESC LIMIT 500`, url.searchParams.get('kind') || 'login');
+    if (get) return all(env, `SELECT a.id,a.kind,a.username,a.mac,a.created_at,a.activated_at,a.expires_at,a.paused,p.name plan,p.mbps FROM accounts a JOIN packages p ON p.id=a.package_id WHERE a.owner_id=? AND a.kind=? ORDER BY a.id DESC LIMIT 500`, me, url.searchParams.get('kind') || 'login');
     if (req.method === 'POST' && !id) {
-      const user = strOf(b.username, 32, 'Username').toLowerCase(), pkg = await packageOf(env, b.package_id);
-      if (!/^[a-z0-9._-]+$/.test(user)) throw new Bad(400, 'Use only letters, numbers, dot, dash and underscore in the username.');
-      const kind = b.kind === 'pppoe' ? 'pppoe' : 'login', router = kind === 'pppoe' ? (await routerOf(env, b.router_id)).id : null, pass = await passFor(kind, b.password);
-      if (await one(env, 'SELECT 1 FROM accounts WHERE username=?', user)) throw new Bad(409, 'That username is taken.');
-      await run(env, 'INSERT INTO accounts (kind,username,pass,package_id,router_id,created_at) VALUES (?,?,?,?,?,?)', kind, user, pass, pkg.id, router, now);
+      const user = userOf(b.username), pkg = await packageOf(env, b.package_id, me);
+      const kind = b.kind === 'pppoe' ? 'pppoe' : 'login', router = kind === 'pppoe' ? (await myRouter(env, b.router_id, me)).id : null, pass = await passFor(kind, b.password);
+      if (await one(env, 'SELECT 1 FROM accounts WHERE owner_id=? AND username=?', me, user)) throw new Bad(409, 'That username is taken.');
+      await run(env, 'INSERT INTO accounts (owner_id,kind,username,pass,package_id,router_id,created_at) VALUES (?,?,?,?,?,?,?)', me, kind, user, pass, pkg.id, router, now);
       return { ok: true };
     }
-    const a = await one(env, `${ACCT} WHERE a.id=?`, Number(id) || 0) || bad(404, 'Account not found.');
+    const a = await one(env, `${ACCT} WHERE a.id=? AND a.owner_id=?`, Number(id) || 0, me) || bad(404, 'Account not found.');
     if (req.method === 'DELETE') await run(env, 'DELETE FROM accounts WHERE id=?', a.id);
     // Disconnect covers every package on that device, or an older one would let it straight back in.
     else if (b.action === 'disconnect' || b.action === 'reconnect') await run(env, 'UPDATE accounts SET paused=? WHERE id=? OR (router_id=? AND mac=? AND expires_at>?)', b.action === 'disconnect' ? 1 : 0, a.id, a.router_id, a.mac, now);
@@ -352,33 +393,34 @@ async function admin(env, req, url, [what, id]) {
   }
 
   if (what === 'vouchers' && req.method === 'POST') {
-    const pkg = await packageOf(env, b.package_id), codes = Array.from({ length: intOf(b.count, 1, 200, 'Number of vouchers') }, voucherCode);
-    await env.DB.batch(codes.map(c => q(env, "INSERT INTO accounts (kind,username,package_id,created_at) VALUES ('voucher',?,?,?)", c, pkg.id, now)));
+    const pkg = await packageOf(env, b.package_id, me), codes = Array.from({ length: intOf(b.count, 1, 200, 'Number of vouchers') }, voucherCode);
+    await env.DB.batch(codes.map(c => q(env, "INSERT INTO accounts (owner_id,kind,username,package_id,created_at) VALUES (?,'voucher',?,?,?)", me, c, pkg.id, now)));
     return { codes, plan: pkg };
   }
 
   if (what === 'packages') {
-    if (get) return all(env, 'SELECT * FROM packages WHERE active=1 ORDER BY mbps, price');
+    if (get) return all(env, 'SELECT * FROM packages WHERE owner_id=? AND active=1 ORDER BY mbps, price', me);
     // Hidden, not deleted: customers who already bought it keep it.
-    if (req.method === 'DELETE') { await run(env, 'UPDATE packages SET active=0 WHERE id=?', Number(id)); return { ok: true }; }
+    if (req.method === 'DELETE') { await run(env, 'UPDATE packages SET active=0 WHERE id=? AND owner_id=?', Number(id), me); return { ok: true }; }
     const mbps = Number(b.mbps);
     if (!(mbps >= 0.1 && mbps <= 1000)) throw new Bad(400, 'Speed must be from 0.1 to 1000 Mb/s.');
     const v = [strOf(b.name, 24, 'Name'), mbps, intOf(b.price, 1, 250000, 'Price'), intOf(b.hours, 1, 8784, 'Hours'), intOf(b.cap_mb, 0, 1e7, 'Daily cap')];
-    if (id) await run(env, 'UPDATE packages SET name=?,mbps=?,price=?,hours=?,cap_mb=? WHERE id=?', ...v, Number(id));
-    else await run(env, 'INSERT INTO packages (name,mbps,price,hours,cap_mb) VALUES (?,?,?,?,?)', ...v);
+    if (id) await run(env, 'UPDATE packages SET name=?,mbps=?,price=?,hours=?,cap_mb=? WHERE id=? AND owner_id=?', ...v, Number(id), me);
+    else await run(env, 'INSERT INTO packages (name,mbps,price,hours,cap_mb,owner_id) VALUES (?,?,?,?,?,?)', ...v, me);
     return { ok: true };
   }
 
   if (what === 'payments') {
-    if (get) return all(env, 'SELECT y.id,y.phone,y.mac,y.amount,y.status,y.receipt,y.error,y.created_at,y.paid_at,p.name plan FROM payments y JOIN packages p ON p.id=y.package_id ORDER BY y.id DESC LIMIT 300');
+    if (get) return all(env, 'SELECT y.id,y.phone,y.mac,y.amount,y.status,y.receipt,y.error,y.created_at,y.paid_at,p.name plan FROM payments y JOIN packages p ON p.id=y.package_id WHERE y.owner_id=? ORDER BY y.id DESC LIMIT 300', me);
     // For money that arrived while M-Pesa never confirmed it: the owner checks their M-Pesa statement first.
-    const p = await one(env, 'SELECT * FROM payments WHERE id=?', Number(id) || 0) || bad(404, 'Payment not found.');
+    const p = await one(env, 'SELECT * FROM payments WHERE id=? AND owner_id=?', Number(id) || 0, me) || bad(404, 'Payment not found.');
     await settle(env, p, 'Confirmed by you', now); // spaces: can never be typed in as a code
     return { ok: true };
   }
 
   if (what === 'routers') {
-    if (get) return (await all(env, 'SELECT id,name,token,iface,admin_mac,info,seen_at FROM routers ORDER BY id')).map(({ token, ...r }) => ({ ...r, online: r.seen_at > now - 6e4, install: `${url.origin}/r/${token}/install.rsc`, remove: `${url.origin}/r/${token}/uninstall.rsc` }));
+    if (get) return (await all(env, 'SELECT id,name,token,iface,admin_mac,info,seen_at FROM routers WHERE owner_id=? ORDER BY id', me)).map(({ token, ...r }) => ({ ...r, online: r.seen_at > now - 6e4, install: `${url.origin}/r/${token}/install.rsc`, remove: `${url.origin}/r/${token}/uninstall.rsc` }));
+    if (id) await myRouter(env, id, me);
     if (req.method === 'DELETE') {
       const { n } = await one(env, "SELECT COUNT(*) n FROM accounts WHERE router_id=? AND (expires_at>? OR kind='pppoe')", Number(id), now);
       if (n) throw new Bad(409, `${n} ${n === 1 ? 'customer still has' : 'customers still have'} time left or a PPPoE login on this router. Replacing the hardware? Keep this entry and run its install command on the new MikroTik.`);
@@ -391,19 +433,19 @@ async function admin(env, req, url, [what, id]) {
     if (iface === 'bridge' && !b.admin_mac) throw new Bad(400, 'Enter your computer\'s MAC address. "bridge" is usually your own network too, and you would be locked out.');
     const mac = b.admin_mac ? macOf(String(b.admin_mac).trim().replace(/-/g, ':')) : '';
     if (id) await run(env, 'UPDATE routers SET name=?, iface=?, admin_mac=? WHERE id=?', name, iface, mac, Number(id));
-    else await run(env, 'INSERT INTO routers (name,iface,admin_mac,token) VALUES (?,?,?,?)', name, iface, mac, randomHex(20));
+    else await run(env, 'INSERT INTO routers (owner_id,name,iface,admin_mac,token) VALUES (?,?,?,?,?)', me, name, iface, mac, randomHex(20));
     return { ok: true };
   }
 
   if (what === 'settings') {
-    const s = await settings(env), m = s.mpesa || {};
+    const s = await settings(env, me), m = s.mpesa || {};
     if (get) return { business: s.business || '', support: s.support || '', mpesa: { ...m, ...Object.fromEntries(SECRETS.map(k => [k, ''])), saved: SECRETS.filter(k => m[k]) } };
     const n = b.mpesa || {}, clean = k => String(n[k] ?? '').trim();
     const next = { mode: n.mode === 'live' ? 'live' : 'sandbox', type: n.type === 'till' ? 'till' : 'paybill', shortcode: clean('shortcode'), till: clean('till'), account: clean('account') };
     for (const k of SECRETS) next[k] = clean(k) || m[k] || ''; // an empty box keeps the saved value
     if (![next.shortcode, next.till].every(v => /^\d{0,10}$/.test(v))) throw new Bad(400, 'Business and till numbers contain digits only.');
     if (next.type === 'till' && next.shortcode && !next.till) throw new Bad(400, 'Enter the till number too.');
-    const put = (k, v) => q(env, 'INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', k, JSON.stringify(v));
+    const put = (k, v) => q(env, 'INSERT INTO settings (owner_id,key,value) VALUES (?,?,?) ON CONFLICT(owner_id,key) DO UPDATE SET value=excluded.value', me, k, JSON.stringify(v));
     await env.DB.batch([put('business', String(b.business || '').trim().slice(0, 40)), put('support', String(b.support || '').trim().slice(0, 20)), put('mpesa', next)]);
     if (!next.key || !next.secret) return { ok: true, mpesa: 'M-Pesa keys are still missing.' };
     return { ok: true, mpesa: await mpesaToken(env, next).then(() => 'M-Pesa accepted the keys.', e => 'Saved, but: ' + e.message) };
@@ -415,7 +457,7 @@ async function admin(env, req, url, [what, id]) {
 async function routerFiles(env, req, url, [token, file]) {
   const router = await one(env, 'SELECT * FROM routers WHERE token=?', token || '') || bad(404, 'Unknown router');
   if (file === 'sync' && req.method === 'POST') return text(await sync(env, router, await req.text(), Date.now()));
-  if (file === 'install.rsc') return text(installScript(router, url.origin, randomHex(12)));
+  if (file === 'install.rsc') return text(!await isOpen(env, router.owner_id) ? ':error "SpotBill: this admin was removed. Contact the main admin."\n' : installScript(router, url.origin, randomHex(12)));
   if (file === 'uninstall.rsc') return text(uninstallScript(router));
   if (REDIRECT_PAGES[file]) return text(REDIRECT_PAGES[file], 'text/html');
   if (file === 'login.html' || file === 'status.html') {

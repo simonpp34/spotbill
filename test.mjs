@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import worker, { dayOf, phoneOf } from './worker/index.js';
 import { openDb } from './dev-db.mjs';
 
@@ -33,7 +34,7 @@ test.beforeEach(async () => {
   };
   env = { DB: openDb(), ADMIN_PASSWORD: 'correct horse', SITE: 'https://x.github.io/spotbill' };
   admin = null;
-  admin = (await call('/a/login', { password: 'correct horse' })).body.token;
+  admin = (await call('/a/login', { username: 'admin', password: 'correct horse' })).body.token;
   await call('/a/routers', { name: 'Shop', iface: 'wlan1', admin_mac: '' });
   router = env.DB.raw.prepare('SELECT * FROM routers').get();
   await call('/a/settings', { business: 'Test', mpesa: { mode: 'sandbox', type: 'till', shortcode: '600000', till: '512345', key: 'k', secret: 's', passkey: 'p' } });
@@ -49,8 +50,8 @@ test('phone numbers', () => {
 
 test('admin pages need the password', async () => {
   const good = admin;
-  for (const bad of [null, '9999999999999.abc', good.replace(/^\d/, '9')]) { admin = bad; for (const p of ['online', 'accounts', 'packages', 'payments', 'routers', 'settings']) assert.equal((await call('/a/' + p)).status, 401); }
-  assert.equal((await call('/a/login', { password: 'wrong' })).status, 403);
+  for (const bad of [null, '9999999999999.abc', '1.9999999999999.abc', good.replace(/^\d/, '2'), good.replace(/\.\d/, '.9')]) { admin = bad; for (const p of ['online', 'accounts', 'packages', 'payments', 'routers', 'settings', 'members']) assert.equal((await call('/a/' + p)).status, 401); }
+  assert.equal((await call('/a/login', { username: 'admin', password: 'wrong' })).status, 403);
   admin = good; clock += 8 * 864e5;
   assert.equal((await call('/a/online')).status, 401);
 });
@@ -316,4 +317,129 @@ test('PPPoE: a username is not a voucher, and hand-made logins are left alone', 
 test('PPPoE: the router check does not read every old account', () => {
   const plan = env.DB.raw.prepare("EXPLAIN QUERY PLAN SELECT * FROM accounts a WHERE a.router_id=1 AND a.kind='pppoe'").all();
   assert.match(JSON.stringify(plan), /accounts_pppoe/);
+});
+
+// ---------- other admins ----------
+const signIn = (username, password) => call('/a/login', { username, password });
+const asMember = async (username = 'juma') => {
+  assert.equal((await call('/a/members', { name: 'Juma Net', username, password: 'member-pw' })).status, 200);
+  return (await signIn(username, 'member-pw')).body.token;
+};
+const as = async (token, fn) => { const was = admin; admin = token; try { return await fn(); } finally { admin = was; } };
+const raw = (sql, ...a) => env.DB.raw.prepare(sql).get(...a);
+
+test('members: each one sees and changes only their own things', async () => {
+  await call('/a/accounts', { username: 'jane', password: 'pass1', package_id: 1 }); await newPpp();
+  const { codes } = (await call('/a/vouchers', { package_id: 1, count: 1 })).body, p = await paid(MAC); await p.cb();
+  const mine = JSON.stringify(env.DB.raw.prepare('SELECT * FROM accounts').all()), juma = await asMember();
+  await as(juma, async () => {
+    for (const list of ['accounts?kind=login', 'accounts?kind=voucher', 'accounts?kind=pppoe', 'payments', 'routers']) assert.deepEqual((await call('/a/' + list)).body, [], list);
+    const o = (await call('/a/online')).body; assert.deepEqual([o.rows.length, o.revenue, o.waiting, o.routers], [0, 0, 0, 0]);
+    const s = (await call('/a/settings')).body; assert.equal(s.business, 'Juma Net'); assert.deepEqual(s.mpesa.saved, []);
+    const own = (await call('/a/packages')).body; assert.equal(own.length, 3); assert.ok(own.every(x => x.id > 3));
+    // the main admin's rows, by number
+    for (let id = 1; id <= 4; id++) {
+      for (const action of ['disconnect', 'reconnect', 'renew', 'password']) assert.equal((await call('/a/accounts/' + id, { action, password: 'stolen1' })).status, 404);
+      assert.equal((await call('/a/accounts/' + id, null, { method: 'DELETE' })).status, 404);
+    }
+    assert.equal((await call('/a/payments/' + p.row.id, {})).status, 404);
+    assert.equal((await call('/a/routers/' + router.id, { name: 'x', iface: 'y' })).status, 404);
+    assert.equal((await call('/a/routers/' + router.id, null, { method: 'DELETE' })).status, 404);
+    assert.equal((await call('/a/vouchers', { package_id: 1, count: 1 })).status, 404);
+    assert.equal((await call('/a/accounts', { username: 'x1', password: 'pass1', package_id: 1 })).status, 404);
+    assert.equal((await call('/a/accounts', { kind: 'pppoe', username: 'x1', password: 'pass1', package_id: own[0].id, router_id: router.id })).status, 404);
+    await call('/a/packages/1', { name: 'Hacked', mbps: 1, price: 1, hours: 1, cap_mb: 0 }); await call('/a/packages/1', null, { method: 'DELETE' });
+    await call('/a/settings', { business: 'Juma Net 2', mpesa: { type: 'paybill', shortcode: '111111', key: 'jk', secret: 'js', passkey: 'jp' } });
+    assert.equal((await call('/a/accounts', { username: 'jane', password: 'other1', package_id: own[0].id })).status, 200); // same name, another business
+    for (const b of [undefined, { name: 'x', username: 'evil', password: 'member-pw' }]) assert.equal((await call('/a/members', b)).status, 403);
+    assert.equal((await call('/a/members/1', { action: 'password', password: 'stolen-pw' })).status, 403);
+  });
+  assert.equal(JSON.stringify(env.DB.raw.prepare('SELECT * FROM accounts WHERE owner_id=1').all()), mine);
+  assert.deepEqual({ ...raw('SELECT name,price,active FROM packages WHERE id=1') }, { name: 'Basic', price: 50, active: 1 });
+  assert.equal((await call('/a/settings')).body.business, 'Test');
+  assert.ok(codes[0]);
+});
+
+test('members: their customers pay them, and their vouchers and logins work only on their own routers', async () => {
+  const juma = await asMember(), shop = router; let theirs;
+  await as(juma, async () => {
+    await call('/a/routers', { name: 'Juma', iface: 'wlan1' });
+    await call('/a/settings', { business: 'Juma Net', mpesa: { type: 'paybill', shortcode: '111111', key: 'jk', secret: 'js', passkey: 'jp' } });
+    theirs = (await call('/a/packages')).body[1];
+    await call('/a/accounts', { username: 'jane', password: 'jumas1', package_id: theirs.id });
+  });
+  await call('/a/accounts', { username: 'jane', password: 'mine11', package_id: 1 });
+  const { codes } = (await call('/a/vouchers', { package_id: 1, count: 1 })).body;
+  await (await paid(MAC2)).cb(); // main admin's sale, receipt SLP1
+  router = raw('SELECT * FROM routers WHERE owner_id=2'); await sync(`H,${MAC},10.5.50.10`);
+  assert.equal((await info(MAC)).business, 'Juma Net');
+  assert.equal((await login(MAC, { voucher: codes[0] })).status, 403);
+  assert.equal((await login(MAC, { voucher: 'SLP1' })).status, 403);
+  assert.equal((await login(MAC, { username: 'jane', password: 'mine11' })).status, 403);
+  assert.equal((await call('/p/pay', { router: router.id, mac: MAC, phone: '0712345678', package: 1 })).status, 404);
+  const p = await paid(MAC, theirs.id); assert.equal(daraja.sent.at(-1).PartyB, '111111'); await p.cb();
+  assert.deepEqual(await sync(`H,${MAC},10.5.50.10`), [`L,${MAC},10.5.50.10,5000k`]);
+  assert.equal((await as(juma, () => call('/a/online'))).body.revenue, theirs.price);
+  assert.equal((await call('/a/online')).body.revenue, 50);
+  assert.equal((await login(MAC, { username: 'jane', password: 'jumas1' })).status, 200);
+  router = shop;
+});
+
+test('members: remove, add back and new password', async () => {
+  const juma = await asMember(), shop = router, is = async n => assert.equal((await as(juma, () => call('/a/online'))).status, n);
+  await as(juma, async () => { await call('/a/routers', { name: 'Juma', iface: 'wlan1' }); await call('/a/settings', { business: 'J', mpesa: { shortcode: '1', key: 'a', secret: 'b', passkey: 'c' } }); });
+  router = raw('SELECT * FROM routers WHERE owner_id=2'); await sync(`H,${MAC},10.5.50.10`, `H,${MAC2},10.5.50.11`);
+  const pending = await paid(MAC, 4);
+  await is(200); await call('/a/members/2', { action: 'remove' }); await is(401);
+  assert.equal((await signIn('juma', 'member-pw')).status, 403);
+  assert.equal((await call('/p/pay', { router: router.id, mac: MAC2, phone: '0712345679', package: 4 })).status, 403);
+  assert.match((await call(`/r/${router.token}/install.rsc`)).body, /^:error/);
+  await pending.cb(); // money that was already on its way still counts, and the time still ends
+  assert.equal((await sync(`H,${MAC},10.5.50.10`)).length, 1);
+  clock += 25 * 36e5; assert.deepEqual(await sync(`A,${MAC},10.5.50.10,sb-3000k,0,0`), [`K,${MAC}`]);
+  await call('/a/members/2', { action: 'restore' }); await is(401);
+  assert.equal((await signIn('juma', 'member-pw')).status, 200);
+  await call('/a/members/2', { action: 'password', password: 'brand-new-pw' });
+  assert.equal((await signIn('juma', 'member-pw')).status, 403); assert.equal((await signIn('JUMA', 'brand-new-pw')).status, 200);
+  assert.equal((await call('/a/members/1', { action: 'remove' })).status, 404); // the main admin cannot lock themself out
+  assert.ok(!/member-pw|brand-new|pass|key/.test(JSON.stringify((await call('/a/members')).body)));
+  router = shop;
+});
+
+test('members: a wrong name, a short password or a taken name is refused, and wrong tries are limited per name', async () => {
+  const add = b => call('/a/members', { name: 'A', username: 'a1', password: 'long-enough', ...b }).then(r => r.status);
+  assert.deepEqual([await add({ username: 'admin' }), await add({ username: 'a b' }), await add({ password: 'short' }), await add({ name: '' }), await add({}), await add({})], [409, 400, 400, 400, 200, 409]);
+  for (const u of ['', 'nobody', 'admin', 'a1']) assert.equal((await signIn(u, '')).status, 403);
+  // a member's own correct sign-in must not reset the count for the main admin
+  for (let i = 0; i < 30; i++) { await signIn('admin', 'guess' + i); await signIn('a1', 'long-enough'); }
+  assert.equal((await signIn('admin', 'guess')).status, 429); assert.equal((await signIn('a1', 'long-enough')).status, 200);
+});
+
+test('members: an older database is upgraded without losing anything', () => {
+  const old = new DatabaseSync(':memory:');
+  old.exec(`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE routers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, token TEXT NOT NULL UNIQUE, iface TEXT NOT NULL, admin_mac TEXT NOT NULL DEFAULT '', info TEXT NOT NULL DEFAULT '', live TEXT NOT NULL DEFAULT '{}', hosts TEXT NOT NULL DEFAULT '{}', seen_at INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE packages (id INTEGER PRIMARY KEY, name TEXT NOT NULL, mbps REAL NOT NULL, price INTEGER NOT NULL, hours INTEGER NOT NULL, cap_mb INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE accounts (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, username TEXT UNIQUE, pass TEXT, phone TEXT, package_id INTEGER NOT NULL, router_id INTEGER, mac TEXT, created_at INTEGER NOT NULL, activated_at INTEGER, expires_at INTEGER, paused INTEGER NOT NULL DEFAULT 0, day INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0);
+    CREATE INDEX accounts_live ON accounts (router_id, expires_at); CREATE INDEX accounts_pppoe ON accounts (router_id) WHERE kind='pppoe';
+    CREATE TABLE payments (id INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE, hook TEXT NOT NULL UNIQUE, router_id INTEGER NOT NULL, mac TEXT NOT NULL, phone TEXT NOT NULL, package_id INTEGER NOT NULL, amount INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', account_id INTEGER, checkout_id TEXT, receipt TEXT, error TEXT, created_at INTEGER NOT NULL, checked_at INTEGER NOT NULL DEFAULT 0, paid_at INTEGER);
+    CREATE INDEX payments_status ON payments (status, created_at); CREATE INDEX payments_paid ON payments (paid_at); CREATE INDEX payments_receipt ON payments (receipt);
+    CREATE TABLE limits (key TEXT PRIMARY KEY, n INTEGER NOT NULL, reset_at INTEGER NOT NULL);
+    INSERT INTO settings VALUES ('business','"Old"'); INSERT INTO packages VALUES (7,'Own',4,60,24,0,1); INSERT INTO routers (id,name,token,iface) VALUES (3,'R','t','wlan1');
+    INSERT INTO accounts VALUES (9,'login','jane','s:h','2547',7,3,'AA',1,2,3,1,4,5);`);
+  const before = { ...old.prepare('SELECT * FROM accounts').get() };
+  for (const f of ['upgrade-admins.sql', 'schema.sql', 'schema.sql']) old.exec(readFileSync(new URL('./' + f, import.meta.url), 'utf8'));
+  assert.deepEqual({ ...old.prepare('SELECT * FROM accounts').get() }, { ...before, owner_id: 1 });
+  assert.deepEqual(old.prepare('SELECT id,owner_id FROM packages').all().map(x => ({ ...x })), [{ id: 7, owner_id: 1 }]);
+  assert.equal(old.prepare('SELECT value FROM settings WHERE owner_id=1').get().value, '"Old"');
+  const shape = db => db.prepare("SELECT m.name t, group_concat(c.name || c.type || c.\"notnull\" || ifnull(c.dflt_value,'')) c FROM sqlite_master m JOIN pragma_table_info(m.name) c WHERE m.type='table' GROUP BY m.name").all().map(x => x.t + ':' + x.c.split(',').sort());
+  assert.deepEqual(shape(old), shape(env.DB.raw));
+  const idx = db => db.prepare("SELECT name FROM sqlite_master WHERE type='index' ORDER BY name").all().map(x => x.name).filter(n => !n.startsWith('sqlite_'));
+  assert.deepEqual(idx(old), idx(env.DB.raw));
+});
+
+test('members: lists do not read through other members\' rows', () => {
+  for (const [sql, index] of [["SELECT * FROM accounts a WHERE a.owner_id=1 AND a.kind='login' ORDER BY a.id DESC LIMIT 500", 'accounts_kind'], ['SELECT * FROM accounts a WHERE a.owner_id=1 AND a.router_id IS NOT NULL AND a.expires_at>5', 'accounts_online'], ['SELECT SUM(amount) FROM payments WHERE owner_id=1 AND paid_at>=5', 'payments_sales'], ['SELECT * FROM payments y WHERE y.owner_id=1 ORDER BY y.id DESC LIMIT 300', 'payments_'],
+    ["SELECT * FROM accounts a WHERE a.kind IN ('mpesa','voucher') AND ((a.owner_id=1 AND a.username='x') OR a.id=(SELECT account_id FROM payments WHERE receipt='x' AND owner_id=1)) LIMIT 1", 'autoindex_accounts']])
+    assert.match(JSON.stringify(env.DB.raw.prepare('EXPLAIN QUERY PLAN ' + sql).all()), new RegExp(index), sql);
 });

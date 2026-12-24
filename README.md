@@ -12,7 +12,7 @@ GitHub Pages can only show pages. It cannot keep M-Pesa keys secret or receive M
 
 ## Try it on your computer
 
-`node dev.mjs`, then open http://localhost:8787 (admin, password `demo-password`) and http://localhost:8788 (customer). The router and M-Pesa are pretend. No money moves. Needs Node 24 or newer. `npm test` runs the tests.
+`node dev.mjs`, then open http://localhost:8787 (admin, username `admin`, password `demo-password`) and http://localhost:8788 (customer). The router and M-Pesa are pretend. No money moves. Needs Node 24 or newer. `npm test` runs the tests.
 
 ## Set it up
 
@@ -27,12 +27,23 @@ You need a GitHub account, a free Cloudflare account, and a Safaricom Daraja acc
    - `npx wrangler deploy`
    - `npx wrangler secret put ADMIN_PASSWORD`
 4. **Website.** Put the `workers.dev` address that step 3 printed into `site/config.js`. Push this folder to a GitHub repository on the `main` branch. In the repository open Settings, Pages, and set Source to **GitHub Actions**. If the first run failed before you did this, run it again from the Actions tab. The repository holds no passwords or keys, so it can be public.
-5. **M-Pesa.** On the admin website open Settings. Enter your Paybill or Till, consumer key, consumer secret and passkey. Start in Testing mode. Switch to Live after Safaricom approves your app ("Go live" on developer.safaricom.co.ke).
+5. **M-Pesa.** Sign in on the admin website with the username `admin` and your admin password. Open Settings. Enter your Paybill or Till, consumer key, consumer secret and passkey. Start in Testing mode. Switch to Live after Safaricom approves your app ("Go live" on developer.safaricom.co.ke).
 6. **MikroTik.** On the admin website open MikroTik, add it, and paste the command it shows into the router's terminal.
 
 Then set your own prices, hours and daily caps under Packages. The starting values are examples.
 
+## Other admins
+
+The username `admin` is the main admin. The Members page, which only the main admin sees, adds and removes people who use SpotBill on their own MikroTik. Each member signs in on the same website and has their own routers, packages, vouchers, customers, payments and M-Pesa details. A new member starts with a copy of the main admin's packages.
+
+- **Removing a member** signs them out and stops their sales. Customers who already paid stay online until their time ends. Nothing is deleted, and **Add back** undoes it.
+- **Everyone shares one server.** The free plan's limit of about 8 MikroTiks counts all members together.
+- **Members trust you with their data.** Their M-Pesa keys and customer list are in your Cloudflare database.
+- **Upgrading a database made before this existed:** run `npx wrangler d1 execute spotbill --remote --file upgrade-admins.sql` once, then the same with `schema.sql`, then `npx wrangler deploy`.
+
 ## What to know
+
+- **WiFi routers behind the MikroTik** must be in access point (bridge) mode. In normal router mode all phones on it look like one device, so one payment opens the internet for everyone.
 
 - **Routers:** any MikroTik with RouterOS 6.45 or newer, or 7. Switches that run SwOS cannot do this. RouterOS licence level 4 allows 200 hotspot users at once, level 5 allows 500.
 - **What the installer changes:** it saves a backup called `before-spotbill`, sets up the hotspot and a PPPoE server on the interface you name, turns FastTrack off (FastTrack skips speed limits, so the router's CPU works harder), and blocks IPv6 for customers (the hotspot cannot see IPv6). The remove command undoes this but keeps the backup file, which you can delete under Files in Winbox. One exception: if the interface already had a hotspot, that hotspot goes back to the `default` profile, so choose its old profile again.
