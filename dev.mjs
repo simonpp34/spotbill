@@ -1,5 +1,6 @@
 // Local demo: the real server and pages, with a pretend MikroTik and a pretend M-Pesa. No money moves.
-//   http://localhost:8787  admin website (username: admin, password: demo-password; a member: juma-net, demo-member)
+//   http://localhost:8787  admin website (username: admin, password: demo-password)
+//   http://localhost:8787/members/  members website (username: juma-net, password: demo-member)
 //   http://localhost:8788  what a customer sees when joining the WiFi
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
@@ -8,7 +9,7 @@ import { openDb } from './dev-db.mjs';
 
 const API = 'http://localhost:8787';
 const env = { DB: openDb(), ADMIN_PASSWORD: 'demo-password', SITE: API, MPESA_BASE: API + '/daraja' };
-const TYPES = { html: 'text/html', js: 'text/javascript' };
+const TYPES = { html: 'text/html', js: 'text/javascript', css: 'text/css' };
 const read = async req => { let b = ''; for await (const c of req) b += c; return b; };
 
 // ---------- pretend M-Pesa: the customer "enters the PIN" after 4 seconds; numbers ending in 00 cancel ----------
@@ -28,15 +29,15 @@ http.createServer(async (req, res) => {
     return res.writeHead(r.status, Object.fromEntries(r.headers)).end(await r.text());
   }
   if (path === '/config.js') return res.setHeader('content-type', TYPES.js).end(`window.API = '${API}';`);
-  const file = { '/': 'index.html', '/portal/login.html': 'portal/login.html' }[path];
+  const file = { '/': 'index.html', '/members/': 'members/index.html', '/app.js': 'app.js', '/app.css': 'app.css', '/portal/login.html': 'portal/login.html' }[path];
   if (!file) return res.writeHead(404).end();
-  res.setHeader('content-type', TYPES.html).end(await readFile(new URL('./site/' + file, import.meta.url)));
+  res.setHeader('content-type', TYPES[file.split('.').pop()]).end(await readFile(new URL('./site/' + file, import.meta.url)));
 }).listen(8787);
 const post = async (path, body, token) => (await fetch(API + path, { method: 'POST', headers: { authorization: 'Bearer ' + token }, body: JSON.stringify(body) })).json();
 
 // ---------- demo data ----------
 const me = '02:00:00:00:00:01', dev = n => '4C:5E:0C:10:20:' + n;
-const { token } = await post('/a/login', { username: 'admin', password: env.ADMIN_PASSWORD });
+const { token } = await post('/a/login', { site: 'admin', username: 'admin', password: env.ADMIN_PASSWORD });
 await post('/a/members', { name: 'Juma Net', username: 'juma-net', password: 'demo-member' }, token);
 await post('/a/routers', { name: 'Main MikroTik', iface: 'bridge', admin_mac: 'AA:BB:CC:DD:EE:FF' }, token);
 await post('/a/settings', { business: 'Mtaa WiFi', support: '0700 000 000', mpesa: { type: 'paybill', shortcode: '174379', key: 'demo', secret: 'demo', passkey: 'demo' } }, token);
@@ -80,4 +81,4 @@ http.createServer(async (req, res) => {
   const html = await (await fetch(`${API}/r/${key}/login.html`)).text();
   res.setHeader('content-type', TYPES.html).end(html.replace('$(logged-in)', on ? 'yes' : 'no').replace('$(mac)', me).replace('$(link-status)', 'http://localhost:8788/status'));
 }).listen(8788);
-console.log(`Admin:    ${API}  (username: admin, password: ${env.ADMIN_PASSWORD})\nCustomer: http://localhost:8788\nVouchers to try: ${codes.slice(1).join(' ')}\nPhone numbers ending in 00 pretend to cancel.`);
+console.log(`Admin:    ${API}  (username: admin, password: ${env.ADMIN_PASSWORD})\nMembers:  ${API}/members/  (username: juma-net, password: demo-member)\nCustomer: http://localhost:8788\nVouchers to try: ${codes.slice(1).join(' ')}\nPhone numbers ending in 00 pretend to cancel.`);

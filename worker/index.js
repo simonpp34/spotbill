@@ -79,7 +79,8 @@ async function signIn(env, req, b, now) {
   const o = await one(env, 'SELECT * FROM owners WHERE username=?', user);
   const ok = o?.id === MAIN ? same(await hmac(keyOf(env, o), 'pw'), await hmac(pass || '-', 'pw')) : same(await hashPass(pass, (o?.pass || '').split(':')[0]), o?.pass || '');
   if (!ok) throw new Bad(403, 'Wrong username or password.');
-  if (!o.active) throw new Bad(403, 'This admin was removed. Contact the main admin.');
+  if (!o.active) throw new Bad(403, 'This member was removed. Contact the main admin.');
+  if ((o.id === MAIN) !== (b.site === 'admin')) throw new Bad(403, o.id === MAIN ? 'You are the main admin. Sign in on the admin website.' : 'You are a member. Sign in on the members website.');
   await run(env, 'DELETE FROM limits WHERE key=?', tries);
   const exp = `${o.id}.${now + 7 * DAY}`;
   return { token: exp + '.' + await hmac(keyOf(env, o), 'session:' + exp) };
@@ -457,7 +458,7 @@ async function admin(env, req, url, [what, id]) {
 async function routerFiles(env, req, url, [token, file]) {
   const router = await one(env, 'SELECT * FROM routers WHERE token=?', token || '') || bad(404, 'Unknown router');
   if (file === 'sync' && req.method === 'POST') return text(await sync(env, router, await req.text(), Date.now()));
-  if (file === 'install.rsc') return text(!await isOpen(env, router.owner_id) ? ':error "SpotBill: this admin was removed. Contact the main admin."\n' : installScript(router, url.origin, randomHex(12)));
+  if (file === 'install.rsc') return text(!await isOpen(env, router.owner_id) ? ':error "SpotBill: this member was removed. Contact the main admin."\n' : installScript(router, url.origin, randomHex(12)));
   if (file === 'uninstall.rsc') return text(uninstallScript(router));
   if (REDIRECT_PAGES[file]) return text(REDIRECT_PAGES[file], 'text/html');
   if (file === 'login.html' || file === 'status.html') {

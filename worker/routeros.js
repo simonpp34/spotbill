@@ -123,7 +123,7 @@ export function installScript(r, origin, pass) {
   return `# SpotBill installer for: ${r.name}
 # Safe to run again. A backup called before-spotbill is saved first.
 :local sbIf "${r.iface}"
-:if ([:len [/interface find where name=$sbIf]] = 0) do={ :error "SpotBill: this router has no interface with that name. Fix it on the admin website." }
+:if ([:len [/interface find where name=$sbIf]] = 0) do={ :error "SpotBill: this router has no interface with that name. Fix it on the SpotBill website." }
 :if ([:len [/interface bridge port find where interface=$sbIf]] > 0) do={ :error "SpotBill: that port belongs to a bridge. Use the bridge name instead." }
 :if ([:len [/file find where name="before-spotbill.backup"]] = 0) do={ /system backup save name=before-spotbill dont-encrypt=yes }
 
@@ -186,7 +186,7 @@ ${r.admin_mac ? `/ip hotspot ip-binding add mac-address=${r.admin_mac} type=bypa
 /system script add name=spotbill policy=${policy} source=(":local sbCert \\"$sbCert\\"\\r\\n:local sbPass \\"${pass}\\"\\r\\n" . ${quote(syncScript(base + '/sync'))})
 /system scheduler add name=spotbill-timer interval=10s start-time=startup policy=${policy} on-event="/system script run spotbill"
 :log info "spotbill: installed"
-:put "SpotBill is installed. This router shows as online on the admin website within 20 seconds."
+:put "SpotBill is installed. This router shows as online on the SpotBill website within 20 seconds."
 `;
 }
 

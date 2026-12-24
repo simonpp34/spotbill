@@ -12,7 +12,7 @@ GitHub Pages can only show pages. It cannot keep M-Pesa keys secret or receive M
 
 ## Try it on your computer
 
-`node dev.mjs`, then open http://localhost:8787 (admin, username `admin`, password `demo-password`) and http://localhost:8788 (customer). The router and M-Pesa are pretend. No money moves. Needs Node 24 or newer. `npm test` runs the tests.
+`node dev.mjs`, then open http://localhost:8787 (admin, username `admin`, password `demo-password`), http://localhost:8787/members/ (a member, username `juma-net`, password `demo-member`) and http://localhost:8788 (customer). The router and M-Pesa are pretend. No money moves. Needs Node 24 or newer. `npm test` runs the tests.
 
 ## Set it up
 
@@ -34,7 +34,7 @@ Then set your own prices, hours and daily caps under Packages. The starting valu
 
 ## Other admins
 
-The username `admin` is the main admin. The Members page, which only the main admin sees, adds and removes people who use SpotBill on their own MikroTik. Each member signs in on the same website and has their own routers, packages, vouchers, customers, payments and M-Pesa details. A new member starts with a copy of the main admin's packages.
+There are two websites. The admin website is `https://YOUR-GITHUB-NAME.github.io/REPOSITORY-NAME/` and only accepts the username `admin`. Its Members page adds and removes people who use SpotBill on their own MikroTik. Members sign in at the same address with `members/` at the end. Each member has their own routers, packages, vouchers, customers, payments and M-Pesa details. A new member starts with a copy of the main admin's packages.
 
 - **Removing a member** signs them out and stops their sales. Customers who already paid stay online until their time ends. Nothing is deleted, and **Add back** undoes it.
 - **Everyone shares one server.** The free plan's limit of about 8 MikroTiks counts all members together.

@@ -34,7 +34,7 @@ test.beforeEach(async () => {
   };
   env = { DB: openDb(), ADMIN_PASSWORD: 'correct horse', SITE: 'https://x.github.io/spotbill' };
   admin = null;
-  admin = (await call('/a/login', { username: 'admin', password: 'correct horse' })).body.token;
+  admin = (await call('/a/login', { site: 'admin', username: 'admin', password: 'correct horse' })).body.token;
   await call('/a/routers', { name: 'Shop', iface: 'wlan1', admin_mac: '' });
   router = env.DB.raw.prepare('SELECT * FROM routers').get();
   await call('/a/settings', { business: 'Test', mpesa: { mode: 'sandbox', type: 'till', shortcode: '600000', till: '512345', key: 'k', secret: 's', passkey: 'p' } });
@@ -327,7 +327,7 @@ test('PPPoE: the router check does not read every old account', () => {
 });
 
 // ---------- other admins ----------
-const signIn = (username, password) => call('/a/login', { username, password });
+const signIn = (username, password, site = 'members') => call('/a/login', { site, username, password });
 const asMember = async (username = 'juma') => {
   assert.equal((await call('/a/members', { name: 'Juma Net', username, password: 'member-pw' })).status, 200);
   return (await signIn(username, 'member-pw')).body.token;
@@ -390,6 +390,14 @@ test('members: their customers pay them, and their vouchers and logins work only
   assert.equal((await call('/a/online')).body.revenue, 50);
   assert.equal((await login(MAC, { username: 'jane', password: 'jumas1' })).status, 200);
   router = shop;
+});
+
+test('members: each website lets in only its own people', async () => {
+  await asMember();
+  assert.equal((await signIn('juma', 'member-pw', 'admin')).body.error, 'You are a member. Sign in on the members website.');
+  assert.equal((await signIn('admin', 'correct horse', 'members')).body.error, 'You are the main admin. Sign in on the admin website.');
+  assert.equal((await signIn('admin', 'correct horse', undefined)).status, 403); assert.equal((await signIn('admin', 'correct horse', 'admin')).status, 200);
+  for (const site of ['admin', 'members']) assert.equal((await signIn('admin', 'wrong', site)).body.error, 'Wrong username or password.'); // says nothing without the password
 });
 
 test('members: remove, add back and new password', async () => {
