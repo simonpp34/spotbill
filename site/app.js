@@ -46,19 +46,25 @@ const pkgSelect = ps => `<label>Package<select name="package_id">${ps.map(p => `
 const state = r => r.paused ? '<span class="tag off">Disconnected</span>' : !r.online ? '<span class="tag">Away</span>' : r.slowed ? '<span class="tag slow">Slowed to 200 Kb/s</span>' : '<span class="tag on">Online</span>';
 const cut = r => r.paused ? `<button class="btn" data-do="reconnect" data-id="${r.id}">Reconnect</button>` : `<button class="btn danger" data-do="disconnect" data-id="${r.id}">Disconnect</button>`;
 
-const pages = {
-  async devices() {
-    const d = await api('online'), on = d.rows.filter(r => r.online).length;
-    const kind = { mpesa: 'M-Pesa', voucher: 'Voucher', login: 'User', pppoe: 'PPPoE' };
-    return head('Devices') + `<div class="stats"><div><strong>${on}</strong><span>online now</span></div><div><strong>${d.waiting}</strong><span>connected, not paid</span></div><div><strong>KES ${d.revenue.toLocaleString()}</strong><span>${d.sales} ${d.sales === 1 ? 'payment' : 'payments'} today</span></div><div><strong>${d.routersUp} of ${d.routers}</strong><span>MikroTik online</span></div></div>`
+// These two are also what the main admin sees of a member who invited them, then without buttons.
+const deviceList = (d, buttons, none) => {
+    const on = d.rows.filter(r => r.online).length, kind = { mpesa: 'M-Pesa', voucher: 'Voucher', login: 'User', pppoe: 'PPPoE' };
+    return `<div class="stats"><div><strong>${on}</strong><span>online now</span></div><div><strong>${d.waiting}</strong><span>connected, not paid</span></div><div><strong>KES ${d.revenue.toLocaleString()}</strong><span>${d.sales} ${d.sales === 1 ? 'payment' : 'payments'} today</span></div>${d.total == null ? '' : `<div><strong>KES ${d.total.toLocaleString()}</strong><span>collected in total</span></div>`}<div><strong>${d.routersUp} of ${d.routers}</strong><span>MikroTik online</span></div></div>`
       + table('1.5fr 1.2fr .9fr 1.4fr .9fr 130px', ['Device', 'Status', 'Package', 'Used today', 'Time', ''], d.rows.map(r => `<div class="row">
         <div><strong>${esc(r.kind === 'voucher' ? code(r.who) : r.who)}</strong><small>${[kind[r.kind], esc(r.ip || r.mac)].filter(Boolean).join(' · ')}${r.code ? '<br>Move code ' + code(r.code) : ''}</small></div>
         <div>${state(r)}${r.online ? `<small class="num">${(r.kbps / 1000).toFixed(1)} Mb/s now</small>` : ''}</div>
         <div>${esc(r.plan)}<small>${r.mbps} Mb/s</small></div>
         <div class="num">${r.cap_mb ? `<div class="bar ${r.slowed ? 'slow' : ''}"><i style="width:${Math.min(100, r.used_mb / r.cap_mb * 100)}%"></i></div><small>${data(r.used_mb)} of ${data(r.cap_mb)}</small>` : data(r.used_mb) + '<small>no daily limit</small>'}</div>
         <div title="${esc(when(r.expires_at))}">${left(r.expires_at)}</div>
-        <div class="end">${cut(r)}</div></div>`),
-        d.routers ? empty('No devices yet', 'Devices appear here after someone pays, uses a voucher or signs in.') : empty('Add your MikroTik first', '<a href="#mikrotik">Open the MikroTik page</a> to connect it.'));
+        <div class="end">${buttons(r)}</div></div>`), none);
+};
+const paymentList = (rows, buttons) => { const tag = { paid: 'on">Paid', pending: 'slow">Waiting for PIN', failed: 'off">Failed' };
+  return table('1.1fr 1fr 1fr 1.6fr 1fr auto', ['Phone', 'Amount', 'Status', 'M-Pesa receipt', 'When', ''], rows.map(p => `<div class="row num"><strong>${esc(p.phone)}</strong><div>KES ${p.amount}<small>${esc(p.plan)}</small></div><div><span class="tag ${tag[p.status]}</span></div><div>${esc(p.receipt || p.error || '–')}</div><div>${when(p.created_at)}</div><div class="end">${buttons(p)}</div></div>`), empty('No payments yet', 'M-Pesa payments show here as soon as a customer starts one.')); };
+
+const pages = {
+  async devices() {
+    const d = await api('online');
+    return head('Devices') + deviceList(d, cut, d.routers ? empty('No devices yet', 'Devices appear here after someone pays, uses a voucher or signs in.') : empty('Add your MikroTik first', '<a href="#mikrotik">Open the MikroTik page</a> to connect it.'));
   },
   async users() {
     const [rows, ps] = await Promise.all([api('accounts?kind=login'), api('packages')]);
@@ -94,9 +100,9 @@ const pages = {
     return head('Packages', '<button class="btn main" data-do="add">New package</button>') + table('1.2fr 1fr 1fr 1fr 1fr auto', ['Name', 'Speed', 'Price', 'Lasts', 'Daily cap', ''], ps.map(p => `<div class="row num"><strong>${esc(p.name)}</strong><div>${p.mbps} Mb/s</div><div>KES ${p.price}</div><div>${span(p.hours)}</div><div>${p.cap_mb ? data(p.cap_mb) : 'No limit'}</div><div class="end"><button class="btn" data-do="edit" data-id="${p.id}">Edit</button><button class="btn danger" data-do="hide" data-id="${p.id}">Stop selling</button></div></div>`), empty('Nothing for sale', 'Add a package so customers can pay.'));
   },
   async payments() {
-    const rows = await api('payments'), tag = { paid: 'on">Paid', pending: 'slow">Waiting for PIN', failed: 'off">Failed' };
+    const rows = await api('payments');
     acts.confirm = id => ask('Confirm this payment yourself?', '<p>Do this only if the money is on your M-Pesa statement. The customer gets the package now.</p>', 'Confirm payment', () => api('payments/' + id, {}));
-    return head('Payments') + table('1.1fr 1fr 1fr 1.6fr 1fr auto', ['Phone', 'Amount', 'Status', 'M-Pesa receipt', 'When', ''], rows.map(p => `<div class="row num"><strong>${esc(p.phone)}</strong><div>KES ${p.amount}<small>${esc(p.plan)}</small></div><div><span class="tag ${tag[p.status]}</span></div><div>${esc(p.receipt || p.error || '–')}</div><div>${when(p.created_at)}</div><div class="end">${p.status === 'paid' ? '' : `<button class="btn" data-do="confirm" data-id="${p.id}">Confirm</button>`}</div></div>`), empty('No payments yet', 'M-Pesa payments show here as soon as a customer starts one.'));
+    return head('Payments') + paymentList(rows, p => p.status === 'paid' ? '' : `<button class="btn" data-do="confirm" data-id="${p.id}">Confirm</button>`);
   },
   async mikrotik() {
     const rs = await api('routers');
@@ -118,6 +124,8 @@ const pages = {
       <p style="margin-top:14px"><b>To remove SpotBill from the router:</b></p><code>${esc(cmd(r.remove))}</code><button class="btn" data-do="copy">Copy</button> <button class="btn" data-do="edit" data-id="${r.id}">Edit</button> <button class="btn danger" data-do="gone" data-id="${r.id}">Remove from this website</button></details></div>`).join('') || `<div class="card">${empty('No MikroTik yet', 'Add one to get its install command.')}</div>`);
   },
   async settings() {
+    acts.share = () => ask('Invite the main admin?', '<p>They will see your connected devices, your customers\' phone numbers, your payments and the money you collected. They cannot change anything. You can stop sharing at any time.</p>', 'Invite', async () => { await api('share', { on: true }); toast('Main admin invited'); });
+    acts.unshare = async () => { await api('share', { on: false }); toast('Stopped. The main admin can no longer see your devices or money.'); show(); };
     const s = await api('settings'), m = s.mpesa, sec = (k, t) => `<label>${t}<input name="${k}" type="password" autocomplete="off" placeholder="${m.saved.includes(k) ? 'Saved. Leave empty to keep it' : ''}"></label>`;
     setTimeout(() => {
       const f = $('#set'), sync = () => { $('#till').hidden = f.type.value !== 'till'; $('#short').textContent = f.type.value === 'till' ? 'Store number (head office number)' : 'Paybill number'; }; f.type.onchange = sync; sync();
@@ -128,7 +136,8 @@ const pages = {
       <div class="card"><h2>M-Pesa</h2><p class="soft" style="margin-bottom:14px">The payment request comes from this number, and the money goes to it. The keys are on developer.safaricom.co.ke, in your Lipa na M-Pesa app.</p>
       <div class="two"><label>Money goes to<select name="type">${opt('paybill', 'Paybill', m.type)}${opt('till', 'Till (Buy Goods)', m.type)}</select></label><label>Mode<select name="mode">${opt('sandbox', 'Testing (no real money)', m.mode)}${opt('live', 'Live', m.mode)}</select></label>
       <label><span id="short"></span><input name="shortcode" value="${esc(m.shortcode)}" inputmode="numeric"></label><label id="till">Till number<input name="till" value="${esc(m.till)}" inputmode="numeric"></label><label>Account name on the request<input name="account" value="${esc(m.account)}" maxlength="12" placeholder="WiFi"></label></div>
-      ${sec('key', 'Consumer key')}${sec('secret', 'Consumer secret')}${sec('passkey', 'Passkey')}</div><button class="btn main">Save settings</button></form>`;
+      ${sec('key', 'Consumer key')}${sec('secret', 'Consumer secret')}${sec('passkey', 'Passkey')}</div><button class="btn main">Save settings</button></form>`
+      + (SITE.name !== 'members' ? '' : `<div class="card" style="max-width:680px;margin-top:22px"><div class="head" style="margin-bottom:8px"><h2>Main admin</h2><span class="tag ${s.shared ? 'on">Invited' : '">Not invited'}</span></div><p class="soft" style="margin-bottom:14px">${s.shared ? 'The main admin can see your devices and payments, but cannot change anything.' : 'The admin website does not show the main admin your devices or the money you collect. Invite them if you want help or want to share your numbers.'}</p>${s.shared ? '<button class="btn danger" data-do="unshare">Stop sharing</button>' : '<button class="btn" data-do="share">Invite main admin</button>'}</div>`);
   }
 };
 let fresh = null;
@@ -146,10 +155,10 @@ let acts = { ...base }, turn = 0;
 main.onclick = async e => { const b = e.target.closest('[data-do]'); if (b) try { await acts[b.dataset.do](b.dataset.id, b); } catch (x) { toast(x.message); } };
 
 async function show(quiet) {
-  const want = location.hash.slice(1), page = pages[want] ? want : SITE.home, mine = ++turn;
+  const [want, arg] = location.hash.slice(1).split('/'), page = pages[want] ? want : SITE.home, mine = ++turn;
   document.querySelectorAll('nav a').forEach(a => a.hash === '#' + page ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
   if (!quiet) acts = { ...base };
-  try { const html = await pages[page](); if (mine === turn) main.innerHTML = html; }
+  try { const html = await pages[page](arg); if (mine === turn) main.innerHTML = html; }
   catch (x) { if (mine === turn && !quiet) main.innerHTML = head('Something is wrong') + `<div class="card"><p class="err">${esc(x.message)}</p></div>`; }
 }
 function gate() { delete localStorage[SITE.key]; $('#app').hidden = true; $('#gate').hidden = false; $('#gate input').focus(); }

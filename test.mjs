@@ -392,6 +392,31 @@ test('members: their customers pay them, and their vouchers and logins work only
   router = shop;
 });
 
+test('members: the main admin sees devices and money only while invited, and can never change them', async () => {
+  const juma = await asMember(), other = await asMember('asha'), shop = router, member = (path, on) => as(juma, () => call(path, on)), see = what => call(`/a/${what}?member=2`);
+  await member('/a/routers', { name: 'Juma', iface: 'wlan1' }); await member('/a/settings', { business: 'J', mpesa: { shortcode: '1', key: 'a', secret: 'b', passkey: 'c' } });
+  router = raw('SELECT * FROM routers WHERE owner_id=2'); await sync(`H,${MAC},10.5.50.10`); await (await paid(MAC, 4)).cb(); await sync(`A,${MAC},10.5.50.10,sb-3000k,0,0`);
+  const refused = async () => { for (const w of ['online', 'payments']) { const r = await see(w); assert.equal(r.status, 403); assert.ok(!JSON.stringify(r.body).includes('2547')); } assert.equal((await call('/a/members')).body.find(m => m.id === 2).shared, 0); };
+  await refused();
+  assert.ok(!/2547|50/.test(JSON.stringify((await call('/a/members')).body.map(({ id, name, username, main, active, created_at, ...rest }) => rest)))); // the list itself gives nothing away
+  assert.equal((await call('/a/share', { on: true })).status, 403); await as(other, () => call('/a/share', { on: true })); await refused(); // nobody else can open it
+  await member('/a/share', { on: 'yes' }); await refused();
+  await member('/a/share', { on: true }); assert.equal((await member('/a/settings')).body.shared, true);
+  const o = (await see('online')).body; assert.deepEqual([o.rows.length, o.rows[0].online, o.revenue, o.total], [1, true, 50, 50]);
+  assert.equal((await see('payments')).body[0].phone, '254712345678'); assert.equal((await call('/a/members')).body.find(m => m.id === 2).shared, 1);
+  // looking only
+  const id = o.rows[0].id, before = JSON.stringify(env.DB.raw.prepare('SELECT * FROM accounts').all());
+  for (const [p, b, method] of [['accounts/' + id, { action: 'disconnect' }], ['accounts/' + id, null, 'DELETE'], ['payments/1', {}], ['settings', { business: 'x' }], ['share', { on: false }], ['routers', { name: 'x', iface: 'y' }], ['vouchers', { package_id: 4, count: 1 }]]) assert.equal((await call(`/a/${p}?member=2`, b, method && { method })).status, 403, p);
+  for (const p of ['routers', 'settings', 'packages', 'accounts', 'members']) assert.equal((await see(p)).status, 403, p);
+  assert.equal(JSON.stringify(env.DB.raw.prepare('SELECT * FROM accounts').all()), before);
+  for (const m of ['2', '1', '3', 'x', '']) assert.equal((await as(other, () => call('/a/online?member=' + m))).status, 403); // a member cannot look at anyone
+  for (const m of ['1', '99', 'x', '']) assert.equal((await call('/a/online?member=' + m)).status, 403);
+  await member('/a/settings', { business: 'J2', mpesa: {} }); assert.equal((await see('online')).status, 200); // saving settings keeps the invite
+  await call('/a/members/2', { action: 'remove' }); await refused(); await call('/a/members/2', { action: 'restore' });
+  await as((await signIn('juma', 'member-pw')).body.token, () => call('/a/share', { on: false })); await refused();
+  router = shop;
+});
+
 test('members: each website lets in only its own people', async () => {
   await asMember();
   assert.equal((await signIn('juma', 'member-pw', 'admin')).body.error, 'You are a member. Sign in on the members website.');

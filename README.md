@@ -38,7 +38,8 @@ There are two websites. The admin website is `https://YOUR-GITHUB-NAME.github.io
 
 - **Removing a member** signs them out and stops their sales. Customers who already paid stay online until their time ends. Nothing is deleted, and **Add back** undoes it.
 - **Everyone shares one server.** The free plan's limit of about 8 MikroTiks counts all members together.
-- **Members trust you with their data.** Their M-Pesa keys and customer list are in your Cloudflare database.
+- **Members' devices and money are private.** The main admin sees them only after the member presses **Invite main admin** under Settings, can never change them, and loses access when the member presses **Stop sharing**. The Members page always shows how many MikroTiks each member has.
+- **Members still trust you with their data.** Their M-Pesa keys and customer list are in your Cloudflare database, which you can open directly in your Cloudflare account.
 - **Upgrading a database made before this existed:** run `npx wrangler d1 execute spotbill --remote --file upgrade-admins.sql` once, then the same with `schema.sql`, then `npx wrangler deploy`.
 
 ## What to know

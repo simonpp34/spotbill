@@ -19,11 +19,16 @@ pages.members = async () => {
   acts.remove = id => ask('Remove this member?', '<p>They are signed out and cannot sign in, and their customers cannot buy or use vouchers. Customers who already paid stay online until their time ends. Nothing is deleted, so you can add the member back later.</p>', 'Remove', () => api('members/' + id, { action: 'remove' }), true);
   acts.copy = copy;
   acts.restore = async id => { await api('members/' + id, { action: 'restore' }); toast('Member added back. Their old password works again.'); show(); };
-  return head('Members', '<button class="btn main" data-do="add">New member</button>') + '<p class="soft" style="margin:-8px 0 16px;max-width:70ch">People who use SpotBill on their own MikroTik. Each one signs in on the members website and sees only their own routers, customers, packages and payments. Their M-Pesa money goes to their own number.</p>'
+  return head('Members', '<button class="btn main" data-do="add">New member</button>') + '<p class="soft" style="margin:-8px 0 16px;max-width:70ch">People who use SpotBill on their own MikroTik. Each one signs in on the members website and sees only their own routers, customers, packages and payments. Their M-Pesa money goes to their own number. You see a member\'s devices and money only after they invite you, under Settings on the members website.</p>'
     + `<div class="card"><h2>Members website</h2><code>${esc(new URL('members/', location.href.split('#')[0]))}</code><button class="btn" data-do="copy">Copy</button></div>`
     + `<div class="stats"><div><strong>${rows.filter(r => !r.main && r.active).length}</strong><span>active, without you</span></div><div><strong>${sum('up')} of ${sum('routers')}</strong><span>MikroTik online, everyone together</span></div></div>`
-    + table('1.4fr 1fr 1fr 1fr 255px', ['Business', 'Username', 'MikroTik online', 'Status', ''], rows.map(r => `<div class="row"><div><strong>${esc(r.name)}</strong><small>${r.main ? 'You' : 'Added ' + when(r.created_at)}</small></div><div>${esc(r.username)}</div><div class="num">${r.up} of ${r.routers}</div>
-      <div><span class="tag ${r.active ? 'on">Active' : 'off">Removed'}</span></div><div class="end">${r.main ? '' : r.active ? `<button class="btn" data-do="newpass" data-id="${r.id}">New password</button><button class="btn danger" data-do="remove" data-id="${r.id}">Remove</button>` : `<button class="btn" data-do="restore" data-id="${r.id}">Add back</button>`}</div></div>`));
+    + table('1.4fr 1fr 1fr 1fr 255px', ['Business', 'Username', 'MikroTik online', 'Devices and money', ''], rows.map(r => `<div class="row"><div><strong>${esc(r.name)}</strong><small>${r.main ? 'You' : 'Added ' + when(r.created_at)}</small>${r.active ? '' : '<span class="tag off">Removed</span>'}</div><div>${esc(r.username)}</div><div class="num">${r.up} of ${r.routers}</div>
+      <div>${r.main ? '<a class="btn link" href="#devices">View</a>' : r.shared ? `<a class="btn link" href="#view/${r.id}">View</a>` : '<span class="soft">Not invited</span>'}</div><div class="end">${r.main ? '' : r.active ? `<button class="btn" data-do="newpass" data-id="${r.id}">New password</button><button class="btn danger" data-do="remove" data-id="${r.id}">Remove</button>` : `<button class="btn" data-do="restore" data-id="${r.id}">Add back</button>`}</div></div>`));
+};
+pages.view = async id => {
+  const q = '?member=' + encodeURIComponent(id), [d, pays, all] = await Promise.all([api('online' + q), api('payments' + q), api('members')]), nothing = () => '';
+  return head(esc(all.find(r => r.id === +id)?.name), '<a class="btn link" href="#members">Back to members</a>') + '<p class="soft" style="margin:-8px 0 16px">This member invited you. You can look, but not change anything.</p>'
+    + deviceList(d, nothing, empty('No devices yet', 'This member has no customers with time left.')) + '<h2 style="margin:22px 0 10px">Payments</h2>' + paymentList(pays, nothing);
 };
 start();
 </script>

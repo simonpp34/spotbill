@@ -339,11 +339,19 @@ const SECRETS = ['key', 'secret', 'passkey'];
 async function admin(env, req, url, [what, id]) {
   const now = Date.now(), get = req.method === 'GET', b = req.method === 'POST' ? await req.json().catch(() => ({})) : {};
   if (what === 'login') return signIn(env, req, b, now);
-  const me = await signedIn(env, req, now);
+  let me = await signedIn(env, req, now);
+  // The main admin may look at a member's devices and payments, never change them, and only while that member's invite is on.
+  const member = url.searchParams.get('member');
+  if (member !== null) {
+    if (me !== MAIN || !get || !['online', 'payments'].includes(what)) throw new Bad(403, 'You can only look at a member\'s devices and payments.');
+    const s = await isOpen(env, Number(member) || 0) && await settings(env, Number(member));
+    if (!s?.shared) throw new Bad(403, 'This member has not invited you to see their devices and money.');
+    me = Number(member);
+  }
 
   if (what === 'members') {
     if (me !== MAIN) throw new Bad(403, 'Only the main admin can do this.');
-    if (get) return (await all(env, 'SELECT o.id,o.username,o.name,o.active,o.created_at,COUNT(r.id) routers,COALESCE(SUM(r.seen_at>?),0) up FROM owners o LEFT JOIN routers r ON r.owner_id=o.id GROUP BY o.id ORDER BY o.active DESC, o.id', now - 6e4)).map(o => ({ ...o, main: o.id === MAIN }));
+    if (get) return (await all(env, "SELECT o.id,o.username,o.name,o.active,o.created_at,COUNT(r.id) routers,COALESCE(SUM(r.seen_at>?),0) up, o.active AND EXISTS (SELECT 1 FROM settings s WHERE s.owner_id=o.id AND s.key='shared' AND s.value='true') shared FROM owners o LEFT JOIN routers r ON r.owner_id=o.id GROUP BY o.id ORDER BY o.active DESC, o.id", now - 6e4)).map(o => ({ ...o, main: o.id === MAIN }));
     if (!id) {
       const user = userOf(b.username), name = strOf(b.name, 40, 'Business name'), pass = await adminPass(b.password), mine = '(SELECT id FROM owners WHERE username=?)';
       if (await one(env, 'SELECT 1 FROM owners WHERE username=?', user)) throw new Bad(409, 'That username is taken.');
@@ -363,6 +371,12 @@ async function admin(env, req, url, [what, id]) {
     return { ok: true };
   }
 
+  if (what === 'share' && req.method === 'POST') {
+    if (me === MAIN) throw new Bad(403, 'Only a member can invite the main admin.');
+    await run(env, "INSERT INTO settings (owner_id,key,value) VALUES (?,'shared',?) ON CONFLICT(owner_id,key) DO UPDATE SET value=excluded.value", me, JSON.stringify(b.on === true));
+    return { ok: true };
+  }
+
   if (what === 'online' && get) {
     const routers = await all(env, 'SELECT * FROM routers WHERE owner_id=?', me), today = dayOf(now) * DAY - EAT;
     const byId = new Map(routers.map(r => [r.id, { ...r, live: JSON.parse(r.live) }]));
@@ -371,7 +385,8 @@ async function admin(env, req, url, [what, id]) {
       return { id: a.id, who: a.kind === 'mpesa' ? a.phone : a.username, code: a.kind === 'mpesa' ? a.username : '', kind: a.kind, mac: a.mac, ip: on ? e.ip : '', router: r?.name || '', kbps: on ? e.kbps : 0, paused: !!a.paused, online: on, ...view(a, e, now) };
     });
     const paid = await one(env, 'SELECT COALESCE(SUM(amount),0) s, COUNT(*) n FROM payments WHERE owner_id=? AND paid_at>=?', me, today);
-    return { rows, revenue: paid.s, sales: paid.n, waiting: routers.reduce((n, r) => n + (r.seen_at > now - 6e4 ? Object.values(JSON.parse(r.hosts)).filter(Boolean).length : 0), 0), routers: routers.length, routersUp: routers.filter(r => r.seen_at > now - 6e4).length, now };
+    const total = member === null ? undefined : (await one(env, 'SELECT COALESCE(SUM(amount),0) s FROM payments WHERE owner_id=? AND paid_at>0', me)).s;
+    return { rows, total, revenue: paid.s, sales: paid.n, waiting: routers.reduce((n, r) => n + (r.seen_at > now - 6e4 ? Object.values(JSON.parse(r.hosts)).filter(Boolean).length : 0), 0), routers: routers.length, routersUp: routers.filter(r => r.seen_at > now - 6e4).length, now };
   }
 
   if (what === 'accounts') {
@@ -440,7 +455,7 @@ async function admin(env, req, url, [what, id]) {
 
   if (what === 'settings') {
     const s = await settings(env, me), m = s.mpesa || {};
-    if (get) return { business: s.business || '', support: s.support || '', mpesa: { ...m, ...Object.fromEntries(SECRETS.map(k => [k, ''])), saved: SECRETS.filter(k => m[k]) } };
+    if (get) return { business: s.business || '', support: s.support || '', shared: !!s.shared, mpesa: { ...m, ...Object.fromEntries(SECRETS.map(k => [k, ''])), saved: SECRETS.filter(k => m[k]) } };
     const n = b.mpesa || {}, clean = k => String(n[k] ?? '').trim();
     const next = { mode: n.mode === 'live' ? 'live' : 'sandbox', type: n.type === 'till' ? 'till' : 'paybill', shortcode: clean('shortcode'), till: clean('till'), account: clean('account') };
     for (const k of SECRETS) next[k] = clean(k) || m[k] || ''; // an empty box keeps the saved value
