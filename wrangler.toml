@@ -9,7 +9,7 @@ SITE = "https://simonpp34.github.io/spotbill"
 [[d1_databases]]
 binding = "DB"
 database_name = "spotbill"
-database_id = "PASTE-DATABASE-ID"
+database_id = "ed2cceb5-e4b3-4d2e-8c82-813ed1a7a24c"
 
 # Checks unfinished M-Pesa payments every minute, in case a callback was lost.
 [triggers]
