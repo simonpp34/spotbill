@@ -1,7 +1,8 @@
 // Shared by both websites: index.html (main admin) and members/index.html. Each one sets SITE, may add pages, then calls start().
+const links = '<a href="#devices">Devices</a><a href="#users">Users</a><a href="#pppoe">PPPoE</a><a href="#vouchers">Vouchers</a><a href="#packages">Packages</a><a href="#payments">Payments</a><a href="#mikrotik">MikroTik</a><a href="#settings">Settings</a>';
 document.body.innerHTML = `<div id="gate" hidden><form><h1>${SITE.title}</h1><label>Username<input name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required></label><label>Password<input type="password" name="password" autocomplete="current-password" required></label><p class="err" role="alert"></p><button class="btn main">Sign in</button></form></div>
 <div id="app" hidden>
-  <nav aria-label="Main"><b>${SITE.title}</b>${SITE.nav}<a href="#devices">Devices</a><a href="#users">Users</a><a href="#pppoe">PPPoE</a><a href="#vouchers">Vouchers</a><a href="#packages">Packages</a><a href="#payments">Payments</a><a href="#mikrotik">MikroTik</a><a href="#settings">Settings</a><button id="out">Sign out</button></nav>
+  <nav aria-label="Main"><b>${SITE.title}</b>${SITE.nav}${SITE.own ? `<details name="side"><summary>${SITE.own}</summary><div>${links}</div></details>` : links}<button id="out">Sign out</button></nav>
   <main id="main"></main>
 </div>
 <dialog id="dlg"></dialog>
@@ -154,11 +155,18 @@ const base = {
 let acts = { ...base }, turn = 0;
 main.onclick = async e => { const b = e.target.closest('[data-do]'); if (b) try { await acts[b.dataset.do](b.dataset.id, b); } catch (x) { toast(x.message); } };
 
+const small = matchMedia('(max-width:820px)'); // same width as in app.css
+function mark(page) {
+  document.querySelectorAll('nav a').forEach(a => {
+    const here = a.hash === '#' + page || a.hash === location.hash;
+    here ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current');
+    if (here && !small.matches && a.closest('details')) a.closest('details').open = true;
+  });
+}
 async function show(quiet) {
   const [want, arg] = location.hash.slice(1).split('/'), page = pages[want] ? want : SITE.home, mine = ++turn;
-  document.querySelectorAll('nav a').forEach(a => a.hash === '#' + page ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
-  if (!quiet) acts = { ...base };
-  try { const html = await pages[page](arg); if (mine === turn) main.innerHTML = html; }
+  if (!quiet) { acts = { ...base }; mark(page); }
+  try { if (!quiet && SITE.before) { await SITE.before(); if (mine !== turn) return; mark(page); } const html = await pages[page](arg); if (mine === turn) main.innerHTML = html; }
   catch (x) { if (mine === turn && !quiet) main.innerHTML = head('Something is wrong') + `<div class="card"><p class="err">${esc(x.message)}</p></div>`; }
 }
 function gate() { delete localStorage[SITE.key]; $('#app').hidden = true; $('#gate').hidden = false; $('#gate input').focus(); }
@@ -168,6 +176,7 @@ $('#gate form').onsubmit = async e => {
   try { localStorage[SITE.key] = (await api('login', { ...fields(e.target), site: SITE.name })).token; e.target.reset(); enter(); } catch (x) { p.textContent = x.message; }
 };
 $('#out').onclick = gate;
+$('nav').onclick = e => { if (small.matches && e.target.closest('a')) document.querySelectorAll('nav details').forEach(d => d.open = false); };
 addEventListener('hashchange', () => { dlg.close(); show(); });
 setInterval(() => { if (localStorage[SITE.key] && !document.hidden && !dlg.open && !main.contains(document.activeElement) && $('nav [aria-current]')?.hash === '#devices') show(true); }, 10000);
 const start = () => localStorage[SITE.key] ? enter() : gate();

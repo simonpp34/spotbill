@@ -8,26 +8,32 @@
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<script>const SITE = { name: 'admin', title: 'SpotBill admin', key: 'sbToken', home: 'members', nav: '<a href="#members">Members</a>' };</script>
+<script>const SITE = { name: 'admin', title: 'SpotBill admin', key: 'sbToken', home: 'members', own: 'My WiFi', nav: '<a href="#members">Members</a><details name="side" id="invited" hidden><summary>Invited</summary><div></div></details>' };</script>
 <script src="config.js"></script>
 <script src="app.js"></script>
 <script>
+let members = [];
+// The side list holds only members who invited the main admin. With no invites it is not shown at all.
+SITE.before = async () => {
+  members = (await api('members')).filter(r => !r.main);
+  const seen = members.filter(r => r.shared);
+  $('#invited').hidden = !seen.length;
+  $('#invited div').innerHTML = seen.map(r => `<a href="#view/${r.id}">${esc(r.name)}</a>`).join('');
+};
 pages.members = async () => {
-  const rows = await api('members'), sum = k => rows.reduce((n, r) => n + r[k], 0);
   acts.add = () => ask('New member', '<label>Business name<small>Their customers see this on the payment page. They can change it.</small><input name="name" required maxlength="40"></label><label>Username<input name="username" required maxlength="32" autocapitalize="none" autocomplete="off"></label><label>Password<small>8 characters or more.</small><input name="password" required minlength="8" autocomplete="off"></label>', 'Add member', async f => { await api('members', f); toast('Member added. Give them the members website, the username and the password.'); });
   acts.newpass = id => ask('New password for this member', '<p>They are signed out everywhere.</p><label>Password<input name="password" required minlength="8" autocomplete="off"></label>', 'Save password', f => api('members/' + id, { action: 'password', password: f.password }));
   acts.remove = id => ask('Remove this member?', '<p>They are signed out and cannot sign in, and their customers cannot buy or use vouchers. Customers who already paid stay online until their time ends. Nothing is deleted, so you can add the member back later.</p>', 'Remove', () => api('members/' + id, { action: 'remove' }), true);
   acts.copy = copy;
   acts.restore = async id => { await api('members/' + id, { action: 'restore' }); toast('Member added back. Their old password works again.'); show(); };
-  return head('Members', '<button class="btn main" data-do="add">New member</button>') + '<p class="soft" style="margin:-8px 0 16px;max-width:70ch">People who use SpotBill on their own MikroTik. Each one signs in on the members website and sees only their own routers, customers, packages and payments. Their M-Pesa money goes to their own number. You see a member\'s devices and money only after they invite you, under Settings on the members website.</p>'
-    + `<div class="card"><h2>Members website</h2><code>${esc(new URL('members/', location.href.split('#')[0]))}</code><button class="btn" data-do="copy">Copy</button></div>`
-    + `<div class="stats"><div><strong>${rows.filter(r => !r.main && r.active).length}</strong><span>active, without you</span></div><div><strong>${sum('up')} of ${sum('routers')}</strong><span>MikroTik online, everyone together</span></div></div>`
-    + table('1.4fr 1fr 1fr 1fr 255px', ['Business', 'Username', 'MikroTik online', 'Devices and money', ''], rows.map(r => `<div class="row"><div><strong>${esc(r.name)}</strong><small>${r.main ? 'You' : 'Added ' + when(r.created_at)}</small>${r.active ? '' : '<span class="tag off">Removed</span>'}</div><div>${esc(r.username)}</div><div class="num">${r.up} of ${r.routers}</div>
-      <div>${r.main ? '<a class="btn link" href="#devices">View</a>' : r.shared ? `<a class="btn link" href="#view/${r.id}">View</a>` : '<span class="soft">Not invited</span>'}</div><div class="end">${r.main ? '' : r.active ? `<button class="btn" data-do="newpass" data-id="${r.id}">New password</button><button class="btn danger" data-do="remove" data-id="${r.id}">Remove</button>` : `<button class="btn" data-do="restore" data-id="${r.id}">Add back</button>`}</div></div>`));
+  return head('Members', '<button class="btn main" data-do="add">New member</button>') + '<p class="soft" style="margin:-8px 0 16px;max-width:70ch">You see a member\'s devices and money only after they invite you.</p>'
+    + table('1.4fr 1fr 330px', ['Business', 'Username', ''], members.map(r => `<div class="row"><div><strong>${esc(r.name)}</strong><small>Added ${when(r.created_at)}</small>${r.active ? '' : '<span class="tag off">Removed</span>'}</div><div>${esc(r.username)}</div>
+      <div class="end">${r.shared ? `<a class="btn link" href="#view/${r.id}">View</a>` : ''}${r.active ? `<button class="btn" data-do="newpass" data-id="${r.id}">New password</button><button class="btn danger" data-do="remove" data-id="${r.id}">Remove</button>` : `<button class="btn" data-do="restore" data-id="${r.id}">Add back</button>`}</div></div>`), empty('No members yet', 'Add someone who wants to use SpotBill on their own MikroTik.'))
+    + `<div class="card"><h2>Members sign in here</h2><code>${esc(new URL('members/', location.href.split('#')[0]))}</code><button class="btn" data-do="copy">Copy</button></div>`;
 };
 pages.view = async id => {
-  const q = '?member=' + encodeURIComponent(id), [d, pays, all] = await Promise.all([api('online' + q), api('payments' + q), api('members')]), nothing = () => '';
-  return head(esc(all.find(r => r.id === +id)?.name), '<a class="btn link" href="#members">Back to members</a>') + '<p class="soft" style="margin:-8px 0 16px">This member invited you. You can look, but not change anything.</p>'
+  const q = '?member=' + encodeURIComponent(id), [d, pays] = await Promise.all([api('online' + q), api('payments' + q)]), nothing = () => '';
+  return head(esc(members.find(r => r.id === +id)?.name)) + '<p class="soft" style="margin:-8px 0 16px">This member invited you. You can look, but not change anything.</p>'
     + deviceList(d, nothing, empty('No devices yet', 'This member has no customers with time left.')) + '<h2 style="margin:22px 0 10px">Payments</h2>' + paymentList(pays, nothing);
 };
 start();
