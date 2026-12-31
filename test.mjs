@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import worker, { dayOf, phoneOf } from './worker/index.js';
 import { openDb } from './dev-db.mjs';
 
-const MAC = 'AA:BB:CC:00:00:01', MAC2 = 'AA:BB:CC:00:00:02', realFetch = globalThis.fetch, realNow = Date.now;
+const MAC = 'AA:BB:CC:00:00:01', MAC2 = 'AA:BB:CC:00:00:02', realFetch = globalThis.fetch, realNow = Date.now, realTimer = globalThis.setTimeout;
 let env, admin, router, clock, daraja, paystack;
 
 const call = async (path, body, { method = body ? 'POST' : 'GET', auth = true } = {}) => {
@@ -25,6 +25,7 @@ const paid = async (mac, pkg = 1) => {
 
 test.beforeEach(async () => {
   clock = Date.UTC(2026, 11, 24, 9); Date.now = () => clock;
+  globalThis.setTimeout = (f, ms) => realTimer(() => { clock += ms; f(); }, 0); // waiting costs no real time
   daraja = { sent: [], query: { errorCode: '500.001.1001' } };
   globalThis.fetch = async (u, o) => {
     if (u.startsWith('https://api.paystack.co/')) return paystack(u.slice(23), o);
@@ -41,7 +42,7 @@ test.beforeEach(async () => {
   await call('/a/settings', { business: 'Test', mpesa: { mode: 'sandbox', type: 'till', shortcode: '600000', till: '512345', key: 'k', secret: 's', passkey: 'p' } });
   await sync(`H,${MAC},10.5.50.10`, `H,${MAC2},10.5.50.11`);
 });
-test.after(() => { globalThis.fetch = realFetch; Date.now = realNow; });
+test.after(() => { globalThis.fetch = realFetch; Date.now = realNow; globalThis.setTimeout = realTimer; });
 
 test('phone numbers', () => {
   for (const p of ['0712345678', '+254 712 345 678', '712345678', '254712345678']) assert.equal(phoneOf(p), '254712345678');
@@ -121,6 +122,21 @@ test('Paystack: the customer gets the same M-Pesa request, and is online only af
   paystack = () => Response.json({ status: false, message: 'Invalid key' }, { status: 401 });
   assert.match((await save('')).body.mpesa, /Saved, but: Paystack refused the secret key/);
   clock += 61_000; assert.equal((await call('/p/pay', { router: router.id, mac: MAC, phone: '0712345678', package: 1 })).status, 502);
+});
+
+test('while a customer pays, the router waits a few seconds for the answer and lets them in at once', async () => {
+  let asked = 0, paidAt = 3;
+  paystack = path => Response.json({ status: true, data: path.startsWith('/transaction/verify/') ? ++asked >= paidAt ? { status: 'success', amount: 5000, currency: 'KES' } : { status: 'ongoing' } : {} });
+  await call('/a/settings', { business: 'T', mpesa: { type: 'paystack', paystack: 'sk_live_abc' } });
+  const wait = async () => { const t = clock, out = await sync(`H,${MAC},10.5.50.10`, `H,${MAC2},10.5.50.11`); return [clock - t - 10_000, out]; }; // sync() itself moves the clock 10 s
+  assert.deepEqual(await wait(), [0, []]); // nobody is paying: no waiting
+  await paid(MAC);
+  assert.deepEqual(await wait(), [4000, [`L,${MAC},10.5.50.10,3000k`]]); // the third look finds the money, same answer
+  paidAt = Infinity; await paid(MAC2);
+  await sync(`A,${MAC},10.5.50.10,sb-3000k,0,0`, `H,${MAC2},10.5.50.11`);
+  assert.deepEqual(await wait(), [6000, [`L,${MAC},10.5.50.10,3000k`]]); // never longer, and other customers still get their answer
+  paystack = () => new Promise(() => {}); // Paystack hangs
+  assert.equal((await wait())[0], 6000);
 });
 
 test('daily cap slows to 200k, midnight restores the speed', async () => {

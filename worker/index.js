@@ -286,7 +286,7 @@ async function callback(env, hook, b) {
 // Asks M-Pesa directly, for when a callback never arrives.
 async function verify(env, p) {
   const now = Date.now();
-  const mine = await run(env, "UPDATE payments SET checked_at=? WHERE id=? AND status='pending' AND checked_at<?", now, p.id, now - 1e4);
+  const mine = await run(env, "UPDATE payments SET checked_at=? WHERE id=? AND status='pending' AND checked_at<?", now, p.id, now - (p.checkout_id ? 1e4 : 1500));
   if (!mine.meta.changes) return;
   const { mpesa: m } = await settings(env, p.owner_id);
   if (!p.checkout_id) { // sent through Paystack, or M-Pesa never answered the request
@@ -302,6 +302,20 @@ async function verify(env, p) {
   const code = r.ResultCode == null ? '' : String(r.ResultCode);
   if (code === '0') await settle(env, p, null, now);
   else if (code && code !== '4999') await fail(env, p.hook, REASONS[code] || r.ResultDesc); // 4999 and errorCode answers mean: customer has not finished
+}
+// While a customer is paying, the router's report is answered up to 6 seconds late, so the answer can already let that customer in.
+// Not longer: the router gives up after 10 seconds without an answer, and reports every 10 seconds.
+async function awaitPayment(env, router, now) {
+  const look = async () => {
+    const open = await all(env, "SELECT * FROM payments WHERE status='pending' AND created_at>? AND router_id=? ORDER BY checked_at LIMIT 2", now - 3e5, router.id);
+    for (const p of open) if (!p.checkout_id) await verify(env, p).catch(e => console.error('verify', p.id, e.message));
+    return !open.length || !!await one(env, 'SELECT 1 FROM accounts WHERE router_id=? AND expires_at>? AND activated_at>=? LIMIT 1', router.id, now, router.seen_at);
+  };
+  for (let i = 0; i < 3; i++) {
+    let timer; const tick = new Promise(r => { timer = setTimeout(r, 2000); });
+    if (await Promise.race([look().catch(() => true), tick])) return clearTimeout(timer); // a slow Paystack must not hold the router longer
+    await tick;
+  }
 }
 async function checkPending(env) {
   const now = Date.now();
@@ -508,7 +522,11 @@ async function admin(env, req, url, [what, id]) {
 // ---------- files for the router ----------
 async function routerFiles(env, req, url, [token, file]) {
   const router = await one(env, 'SELECT * FROM routers WHERE token=?', token || '') || bad(404, 'Unknown router');
-  if (file === 'sync' && req.method === 'POST') return text(await sync(env, router, await req.text(), Date.now()));
+  if (file === 'sync' && req.method === 'POST') {
+    const report = await req.text(), now = Date.now();
+    await awaitPayment(env, router, now);
+    return text(await sync(env, router, report, now));
+  }
   if (file === 'install.rsc') return text(!await isOpen(env, router.owner_id) ? ':error "SpotBill: this member was removed. Contact the main admin."\n' : installScript(router, url.origin, randomHex(12)));
   if (file === 'uninstall.rsc') return text(uninstallScript(router));
   if (REDIRECT_PAGES[file]) return text(REDIRECT_PAGES[file], 'text/html');

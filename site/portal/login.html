@@ -197,9 +197,9 @@ function onward(step) {
 }
 // The router switches this device on by itself. Ask the router, not the server, whether it has.
 async function connect(step) {
-  wait('Connecting you…', 'This takes about 10 seconds. Keep this page open.', step);
-  for (var i = 0; i < 30; i++) {
-    await sleep(2);
+  wait('Connecting you…', 'This takes up to 10 seconds. Keep this page open.', step);
+  for (var i = 0; i < 60; i++) {
+    await sleep(1);
     try { if (new DOMParser().parseFromString(await (await fetch(D.status, { cache: 'no-store' })).text(), 'text/html').body.dataset.in === 'yes') return onward(step); } catch (e) { /* WiFi blinked, ask again */ }
   }
   wait(); fail('Your package is active, but the router is slow to answer. Turn WiFi off and on, then open this page again.');
@@ -225,8 +225,8 @@ submit('pay', async function () {
   var p = chosen(), id = (await api('pay', { router: D.router, mac: D.mac, phone: el('phone').value, package: p.id })).payment;
   try { localStorage.phone = el('phone').value; } catch (e) { /* storage is off in some WiFi pop-ups */ }
   wait('Check your phone', 'Enter your M-Pesa PIN to pay KES ' + p.price + '.', 1);
-  for (var i = 0; i < 60; i++) {
-    await sleep(3);
+  for (var i = 0; i < 120; i++) {
+    await sleep(1.5);
     var s; try { s = await api('pay?id=' + id); } catch (e) { continue; }
     if (s.status === 'failed') throw new Error(s.error || 'The payment did not go through. Try again.');
     if (s.status === 'paid') { if (online) return location.reload(); return connect(2); }
