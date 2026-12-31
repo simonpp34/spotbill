@@ -193,7 +193,8 @@ export async function sync(env, router, body, now) {
 // ---------- M-Pesa ----------
 const settings = async (env, owner) => Object.fromEntries((await all(env, 'SELECT key,value FROM settings WHERE owner_id=?', owner)).map(r => [r.key, JSON.parse(r.value)]));
 const LIPA = { shortcode: 'Paybill or store number', key: 'consumer key', secret: 'consumer secret', passkey: 'passkey' };
-const lacks = m => Object.keys(LIPA).filter(k => !m?.[k]).map(k => LIPA[k]); // what is still missing before customers can pay
+const needs = m => m?.type === 'paystack' ? { paystack: 'Paystack secret key' } : LIPA;
+const lacks = m => Object.entries(needs(m)).filter(([k]) => !m?.[k]).map(([, name]) => name); // what is still missing before customers can pay
 const mpesaUrl = (env, m) => env.MPESA_BASE || (m.mode === 'live' ? 'https://api.safaricom.co.ke' : 'https://sandbox.safaricom.co.ke');
 
 async function mpesaToken(env, m) {
@@ -211,6 +212,15 @@ async function mpesaCall(env, m, path, extra) {
   return r.json().catch(() => ({ errorMessage: 'M-Pesa sent an unreadable answer (' + r.status + ')' }));
 }
 
+// Paystack sends the same M-Pesa request to the phone and pays the money out to the owner's bank account.
+async function paystack(m, path, body) {
+  const r = await fetch('https://api.paystack.co' + path, {
+    method: body ? 'POST' : 'GET', signal: AbortSignal.timeout(20000), headers: { authorization: 'Bearer ' + m.paystack, 'content-type': 'application/json' }, body: body && JSON.stringify(body)
+  });
+  if (r.status === 401) throw new Bad(502, 'Paystack refused the secret key.');
+  return r.json(); // an unreadable answer throws, and counts as no answer
+}
+
 async function pay(env, origin, b) {
   const router = await routerOf(env, b.router), mac = presentOf(router, b.mac), phone = phoneOf(b.phone), pkg = await packageOf(env, b.package, router.owner_id);
   const { mpesa: m, business } = await settings(env, router.owner_id);
@@ -223,7 +233,11 @@ async function pay(env, origin, b) {
   await run(env, 'INSERT INTO payments (owner_id,token,hook,router_id,mac,phone,package_id,amount,created_at) VALUES (?,?,?,?,?,?,?,?,?)', router.owner_id, token, hook, router.id, mac, phone, pkg.id, pkg.price, Date.now());
   let r;
   try {
-    r = await mpesaCall(env, m, '/mpesa/stkpush/v1/processrequest', {
+    if (m.type === 'paystack') {
+      // The reference is the customer's own token, never the hook: whoever knows the hook can report a payment as paid.
+      const { status, message, data } = await paystack(m, '/charge', { email: phone + '@' + new URL(origin).hostname, amount: pkg.price * 100, currency: 'KES', reference: token, mobile_money: { phone: '+' + phone, provider: 'mpesa' } });
+      r = status && data?.status !== 'failed' ? { ResponseCode: 0 } : { errorMessage: data?.message || message };
+    } else r = await mpesaCall(env, m, '/mpesa/stkpush/v1/processrequest', {
       TransactionType: m.type === 'till' ? 'CustomerBuyGoodsOnline' : 'CustomerPayBillOnline',
       Amount: pkg.price, PartyA: phone, PartyB: m.type === 'till' ? m.till : m.shortcode, PhoneNumber: phone,
       CallBackURL: `${origin}/cb/${hook}`, AccountReference: (m.account || business || 'WiFi').slice(0, 12), TransactionDesc: 'WiFi package'
@@ -236,7 +250,7 @@ async function pay(env, origin, b) {
     await fail(env, hook, r.errorMessage || r.ResponseDescription || 'Rejected');
     throw new Bad(502, 'M-Pesa could not send the request to this phone. Check the number and try again.');
   }
-  await run(env, 'UPDATE payments SET checkout_id=? WHERE hook=?', r.CheckoutRequestID, hook);
+  if (r.CheckoutRequestID) await run(env, 'UPDATE payments SET checkout_id=? WHERE hook=?', r.CheckoutRequestID, hook);
   return { payment: token };
 }
 
@@ -273,8 +287,18 @@ async function callback(env, hook, b) {
 async function verify(env, p) {
   const now = Date.now();
   const mine = await run(env, "UPDATE payments SET checked_at=? WHERE id=? AND status='pending' AND checked_at<?", now, p.id, now - 1e4);
-  if (!mine.meta.changes || !p.checkout_id) return;
-  const r = await mpesaCall(env, (await settings(env, p.owner_id)).mpesa, '/mpesa/stkpushquery/v1/query', { CheckoutRequestID: p.checkout_id });
+  if (!mine.meta.changes) return;
+  const { mpesa: m } = await settings(env, p.owner_id);
+  if (!p.checkout_id) { // sent through Paystack, or M-Pesa never answered the request
+    if (m?.type !== 'paystack') return;
+    const { data: d } = await paystack(m, '/transaction/verify/' + p.token);
+    if (d?.status === 'success') {
+      if (d.currency === 'KES' && d.amount >= p.amount * 100) await settle(env, p, d.receipt_number || null, now);
+      else await fail(env, p.hook, `Paid ${d.currency} ${d.amount / 100}, expected ${p.amount}`);
+    } else if (d?.status === 'failed' || d?.status === 'reversed') await fail(env, p.hook, d.message || d.gateway_response || 'The payment did not go through.');
+    return; // any other status means: customer has not finished
+  }
+  const r = await mpesaCall(env, m, '/mpesa/stkpushquery/v1/query', { CheckoutRequestID: p.checkout_id });
   const code = r.ResultCode == null ? '' : String(r.ResultCode);
   if (code === '0') await settle(env, p, null, now);
   else if (code && code !== '4999') await fail(env, p.hook, REASONS[code] || r.ResultDesc); // 4999 and errorCode answers mean: customer has not finished
@@ -305,7 +329,7 @@ async function portal(env, req, url, path) {
   if (path === 'pay' && req.method === 'GET') {
     const find = () => one(env, 'SELECT * FROM payments WHERE token=?', url.searchParams.get('id') || '');
     let p = await find() || bad(404, 'Unknown payment');
-    if (p.status === 'pending' && p.created_at < now - 15e3) {
+    if (p.status === 'pending' && (!p.checkout_id || p.created_at < now - 15e3)) { // Paystack is only asked, it does not report back here
       await verify(env, p).catch(e => console.error('verify', p.id, e.message));
       p = await find();
     }
@@ -340,7 +364,7 @@ async function portal(env, req, url, path) {
 const CODE = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // no 0/O, 1/I/L
 const voucherCode = () => { let s = ''; while (s.length < 8) { const b = crypto.getRandomValues(new Uint8Array(1))[0]; if (b < 248) s += CODE[b % 31]; } return s; };
 const ipOf = req => req.headers.get('cf-connecting-ip') || '';
-const SECRETS = ['key', 'secret', 'passkey'];
+const SECRETS = ['key', 'secret', 'passkey', 'paystack'];
 
 async function admin(env, req, url, [what, id]) {
   const now = Date.now(), get = req.method === 'GET', b = req.method === 'POST' ? await req.json().catch(() => ({})) : {};
@@ -465,13 +489,17 @@ async function admin(env, req, url, [what, id]) {
     const s = await settings(env, me), m = s.mpesa || {};
     if (get) return { business: s.business || '', support: s.support || '', shared: !!s.shared, mpesa: { ...m, ...Object.fromEntries(SECRETS.map(k => [k, ''])), saved: SECRETS.filter(k => m[k]) } };
     const n = b.mpesa || {}, clean = k => String(n[k] ?? '').trim();
-    const next = { mode: n.mode === 'live' ? 'live' : 'sandbox', type: n.type === 'till' ? 'till' : 'paybill', shortcode: clean('shortcode'), till: clean('till'), account: clean('account') };
+    const next = { mode: n.mode === 'live' ? 'live' : 'sandbox', type: ['till', 'paystack'].includes(n.type) ? n.type : 'paybill', shortcode: clean('shortcode'), till: clean('till'), account: clean('account') };
     for (const k of SECRETS) next[k] = clean(k) || m[k] || ''; // an empty box keeps the saved value
     if (![next.shortcode, next.till].every(v => /^\d{0,10}$/.test(v))) throw new Bad(400, 'Business and till numbers contain digits only.');
+    if (next.paystack && !/^sk_(live|test)_\w+$/.test(next.paystack)) throw new Bad(400, 'The Paystack secret key starts with sk_live_ or sk_test_. The one that starts with pk_ is the public key.');
     if (next.type === 'till' && next.shortcode && !next.till) throw new Bad(400, 'Enter the till number too.');
     const put = (k, v) => q(env, 'INSERT INTO settings (owner_id,key,value) VALUES (?,?,?) ON CONFLICT(owner_id,key) DO UPDATE SET value=excluded.value', me, k, JSON.stringify(v));
     await env.DB.batch([put('business', String(b.business || '').trim().slice(0, 40)), put('support', String(b.support || '').trim().slice(0, 20)), put('mpesa', next)]);
     if (lacks(next).length) return { ok: true, mpesa: 'Customers cannot pay by M-Pesa yet. Still missing: ' + lacks(next).join(', ') + '.' };
+    if (next.type === 'paystack') return { ok: true, mpesa: await paystack(next, '/transaction?perPage=1').then(
+      () => next.paystack.startsWith('sk_live_') ? 'Paystack accepted the secret key. Make one small payment to check it.' : 'Paystack accepted the key, but it is a test key: customers get internet without real money. Use the sk_live_ key to sell.',
+      e => 'Saved, but: ' + (e instanceof Bad ? e.message : 'Paystack did not answer. Try again.')) };
     return { ok: true, mpesa: await mpesaToken(env, next).then(() => 'M-Pesa accepted the consumer key and secret. Make one small payment to check the number and passkey.', e => 'Saved, but: ' + e.message) };
   }
   throw new Bad(404, 'Not found');

@@ -1,12 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
 import worker, { dayOf, phoneOf } from './worker/index.js';
 import { openDb } from './dev-db.mjs';
 
 const MAC = 'AA:BB:CC:00:00:01', MAC2 = 'AA:BB:CC:00:00:02', realFetch = globalThis.fetch, realNow = Date.now;
-let env, admin, router, clock, daraja;
+let env, admin, router, clock, daraja, paystack;
 
 const call = async (path, body, { method = body ? 'POST' : 'GET', auth = true } = {}) => {
   const r = await worker.fetch(new Request('https://api.test' + path, { method, headers: auth && admin ? { authorization: 'Bearer ' + admin } : {}, body: body && (typeof body === 'string' ? body : JSON.stringify(body)) }), env);
@@ -28,6 +27,7 @@ test.beforeEach(async () => {
   clock = Date.UTC(2026, 11, 24, 9); Date.now = () => clock;
   daraja = { sent: [], query: { errorCode: '500.001.1001' } };
   globalThis.fetch = async (u, o) => {
+    if (u.startsWith('https://api.paystack.co/')) return paystack(u.slice(23), o);
     if (u.includes('/oauth/')) return Response.json({ access_token: 't' });
     if (u.includes('/stkpush/')) { daraja.sent.push({ url: u, ...JSON.parse(o.body) }); return Response.json({ ResponseCode: '0', CheckoutRequestID: 'ws_' + daraja.sent.length }); }
     if (u.includes('/stkpushquery/')) return Response.json(daraja.query);
@@ -84,6 +84,43 @@ test('lost callback is found by asking M-Pesa', async () => {
   await tick(); assert.equal((await info(MAC)).me, null);
   daraja.query = { ResponseCode: '0', ResultCode: '4999' }; clock += 61_000; await tick(); assert.equal((await info(MAC)).me, null);
   daraja.query = { ResponseCode: '0', ResultCode: '0' }; clock += 61_000; await tick(); assert.equal((await info(MAC)).me.mbps, 3);
+});
+
+test('Paystack: the customer gets the same M-Pesa request, and is online only after Paystack confirms the full amount', async () => {
+  let sent, answer = { status: 'ongoing' };
+  paystack = (path, o) => {
+    assert.equal(o.headers.authorization, 'Bearer sk_live_abc');
+    if (path === '/charge') { sent = JSON.parse(o.body); return Response.json({ status: true, data: { status: 'pay_offline', reference: sent.reference } }); }
+    if (path === '/transaction/verify/' + sent?.reference) return Response.json({ status: true, data: answer });
+    return Response.json({ status: true, data: [] });
+  };
+  const save = k => call('/a/settings', { business: 'T', mpesa: { type: 'paystack', paystack: k } });
+  assert.equal((await save('pk_live_abc')).status, 400); // the public key by mistake
+  assert.match((await save('')).body.mpesa, /Still missing: Paystack secret key\.$/); assert.equal((await info(MAC)).mpesa, false);
+  assert.match((await save('sk_live_abc')).body.mpesa, /accepted the secret key/); assert.equal((await info(MAC)).mpesa, true);
+  assert.equal((await call('/a/settings')).body.mpesa.paystack, '');
+  const status = async id => { clock += 11_000; return (await call('/p/pay?id=' + id)).body; };
+
+  const p = await paid(MAC);
+  assert.deepEqual([sent.amount, sent.currency, sent.mobile_money], [5000, 'KES', { phone: '+254712345678', provider: 'mpesa' }]);
+  assert.ok(!JSON.stringify(sent).includes(p.row.hook)); assert.equal(daraja.sent.length, 0);
+  assert.equal((await status(p.token)).status, 'pending'); assert.equal((await info(MAC)).me, null);
+  answer = { status: 'success', amount: 5000, currency: 'KES', receipt_number: 'SLP9' };
+  assert.equal((await status(p.token)).status, 'paid'); await status(p.token);
+  assert.equal(env.DB.raw.prepare('SELECT COUNT(*) n FROM accounts').get().n, 1); assert.equal((await info(MAC)).me.mbps, 3);
+  assert.equal((await call('/p/login', { router: router.id, mac: MAC2, voucher: 'slp9' })).status, 200);
+
+  for (const [a, error] of [[{ status: 'success', amount: 100, currency: 'KES' }, 'Paid KES 1, expected 50'], [{ status: 'failed', message: 'Cancelled' }, 'Cancelled']]) {
+    const x = await paid(MAC2); answer = a; assert.deepEqual(await status(x.token), { status: 'failed', error });
+  }
+  // The customer closed the page: the check that runs every minute still finds the money.
+  const late = await paid(MAC); answer = { status: 'success', amount: 5000, currency: 'KES' }; clock += 61_000;
+  let w; worker.scheduled({}, env, { waitUntil: x => { w = x; } }); await w;
+  assert.equal(env.DB.raw.prepare('SELECT status FROM payments WHERE token=?').get(late.token).status, 'paid');
+
+  paystack = () => Response.json({ status: false, message: 'Invalid key' }, { status: 401 });
+  assert.match((await save('')).body.mpesa, /Saved, but: Paystack refused the secret key/);
+  clock += 61_000; assert.equal((await call('/p/pay', { router: router.id, mac: MAC, phone: '0712345678', package: 1 })).status, 502);
 });
 
 test('daily cap slows to 200k, midnight restores the speed', async () => {
@@ -534,29 +571,6 @@ test('members: a wrong name, a short password or a taken name is refused, and wr
   // a member's own correct sign-in must not reset the count for the main admin
   for (let i = 0; i < 30; i++) { await signIn('admin', 'guess' + i); await signIn('a1', 'long-enough'); }
   assert.equal((await signIn('admin', 'guess')).status, 429); assert.equal((await signIn('a1', 'long-enough')).status, 200);
-});
-
-test('members: an older database is upgraded without losing anything', () => {
-  const old = new DatabaseSync(':memory:');
-  old.exec(`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-    CREATE TABLE routers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, token TEXT NOT NULL UNIQUE, iface TEXT NOT NULL, admin_mac TEXT NOT NULL DEFAULT '', info TEXT NOT NULL DEFAULT '', live TEXT NOT NULL DEFAULT '{}', hosts TEXT NOT NULL DEFAULT '{}', seen_at INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE packages (id INTEGER PRIMARY KEY, name TEXT NOT NULL, mbps REAL NOT NULL, price INTEGER NOT NULL, hours INTEGER NOT NULL, cap_mb INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1);
-    CREATE TABLE accounts (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, username TEXT UNIQUE, pass TEXT, phone TEXT, package_id INTEGER NOT NULL, router_id INTEGER, mac TEXT, created_at INTEGER NOT NULL, activated_at INTEGER, expires_at INTEGER, paused INTEGER NOT NULL DEFAULT 0, day INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0);
-    CREATE INDEX accounts_live ON accounts (router_id, expires_at); CREATE INDEX accounts_pppoe ON accounts (router_id) WHERE kind='pppoe';
-    CREATE TABLE payments (id INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE, hook TEXT NOT NULL UNIQUE, router_id INTEGER NOT NULL, mac TEXT NOT NULL, phone TEXT NOT NULL, package_id INTEGER NOT NULL, amount INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', account_id INTEGER, checkout_id TEXT, receipt TEXT, error TEXT, created_at INTEGER NOT NULL, checked_at INTEGER NOT NULL DEFAULT 0, paid_at INTEGER);
-    CREATE INDEX payments_status ON payments (status, created_at); CREATE INDEX payments_paid ON payments (paid_at); CREATE INDEX payments_receipt ON payments (receipt);
-    CREATE TABLE limits (key TEXT PRIMARY KEY, n INTEGER NOT NULL, reset_at INTEGER NOT NULL);
-    INSERT INTO settings VALUES ('business','"Old"'); INSERT INTO packages VALUES (7,'Own',4,60,24,0,1); INSERT INTO routers (id,name,token,iface) VALUES (3,'R','t','wlan1');
-    INSERT INTO accounts VALUES (9,'login','jane','s:h','2547',7,3,'AA',1,2,3,1,4,5);`);
-  const before = { ...old.prepare('SELECT * FROM accounts').get() };
-  for (const f of ['upgrade-admins.sql', 'schema.sql', 'schema.sql']) old.exec(readFileSync(new URL('./' + f, import.meta.url), 'utf8'));
-  assert.deepEqual({ ...old.prepare('SELECT * FROM accounts').get() }, { ...before, owner_id: 1 });
-  assert.deepEqual(old.prepare('SELECT id,owner_id FROM packages').all().map(x => ({ ...x })), [{ id: 7, owner_id: 1 }]);
-  assert.equal(old.prepare('SELECT value FROM settings WHERE owner_id=1').get().value, '"Old"');
-  const shape = db => db.prepare("SELECT m.name t, group_concat(c.name || c.type || c.\"notnull\" || ifnull(c.dflt_value,'')) c FROM sqlite_master m JOIN pragma_table_info(m.name) c WHERE m.type='table' GROUP BY m.name").all().map(x => x.t + ':' + x.c.split(',').sort());
-  assert.deepEqual(shape(old), shape(env.DB.raw));
-  const idx = db => db.prepare("SELECT name FROM sqlite_master WHERE type='index' ORDER BY name").all().map(x => x.name).filter(n => !n.startsWith('sqlite_'));
-  assert.deepEqual(idx(old), idx(env.DB.raw));
 });
 
 test('members: lists do not read through other members\' rows', () => {

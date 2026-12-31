@@ -18,7 +18,7 @@ GitHub Pages can only show pages. It cannot keep M-Pesa keys secret or receive M
 
 Install [Node.js](https://nodejs.org) 24 or newer and [Git](https://git-scm.com) first. Run the commands below in a terminal opened in this folder.
 
-You need a GitHub account, a free Cloudflare account, and a Safaricom Daraja account.
+You need a GitHub account, a free Cloudflare account, and a Paystack or Safaricom Daraja account.
 
 1. **Database.** In this folder run `npx wrangler login`, then `npx wrangler d1 create spotbill`. Copy the `database_id` it prints into `wrangler.toml`.
 2. **Site address.** `SITE` in `wrangler.toml` must be `https://YOUR-GITHUB-NAME.github.io/REPOSITORY-NAME`. Change it if you copied this project or renamed the repository.
@@ -27,7 +27,7 @@ You need a GitHub account, a free Cloudflare account, and a Safaricom Daraja acc
    - `npx wrangler deploy`
    - `npx wrangler secret put ADMIN_PASSWORD`
 4. **Website.** Put the `workers.dev` address that step 3 printed into `site/config.js`. Push this folder to a GitHub repository on the `main` branch. In the repository open Settings, Pages, and set Source to **GitHub Actions**. If the first run failed before you did this, run it again from the Actions tab. The repository holds no passwords or keys, so it can be public.
-5. **M-Pesa.** Sign in on the admin website with the username `admin` and your admin password. Open Settings. Enter your Paybill or Till, consumer key, consumer secret and passkey. Start in Testing mode. Switch to Live after Safaricom approves your app ("Go live" on developer.safaricom.co.ke).
+5. **M-Pesa.** Sign in on the admin website with the username `admin` and your admin password. Open Settings. To have the money sent to your bank account without a Paybill or Till, choose "My bank account (Paystack)" and enter the live secret key from your Paystack account. Otherwise enter your Paybill or Till, consumer key, consumer secret and passkey. Start in Testing mode. Switch to Live after Safaricom approves your app ("Go live" on developer.safaricom.co.ke).
 6. **MikroTik.** On the admin website open MikroTik, add it, and paste the command it shows into the router's terminal.
 
 Then set your own prices, hours and daily caps under Packages. The starting values are examples. The customer page does not mention the daily cap.
@@ -40,7 +40,6 @@ There are two websites. The admin website is `https://YOUR-GITHUB-NAME.github.io
 - **Everyone shares one server.** The free plan's limits (see below) count all members together.
 - **Members' devices and money are private.** The main admin sees them only after the member presses **Invite main admin** under Settings, can never change them, and loses access when the member presses **Stop sharing**. Members who invited the main admin appear under **Invited** at the side of the admin website. Your own routers, customers and settings are under **My WiFi**.
 - **Members still trust you with their data.** Their M-Pesa keys and customer list are in your Cloudflare database, which you can open directly in your Cloudflare account.
-- **Upgrading a database made before this existed:** run `npx wrangler d1 execute spotbill --remote --file upgrade-admins.sql` once, then the same with `schema.sql`, then `npx wrangler deploy`.
 
 ## What to know
 
